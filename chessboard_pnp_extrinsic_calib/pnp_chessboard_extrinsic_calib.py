@@ -1,0 +1,1317 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+High-precision chessboard PnP camera extrinsic calibration.
+
+Coordinate convention used by this script:
+  - Transform matrices are named T_parent_child and map child coordinates into
+    parent coordinates.
+  - OpenCV solvePnP returns T_camera_board, because board points are transformed
+    into the camera optical frame before projection.
+  - If T_base_board is known, the calibrated camera pose is:
+        T_base_camera = T_base_board @ inverse(T_camera_board)
+  - The camera frame solved by OpenCV is the ROS optical camera frame
+    (x right, y down, z forward).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import math
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import yaml
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_OUTPUT = SCRIPT_DIR / "output" / "chessboard_extrinsic_result.yaml"
+DEFAULT_DEBUG_DIR = SCRIPT_DIR / "output" / "debug"
+FIXED_BOARD_COLS = 9
+FIXED_BOARD_ROWS = 6
+FIXED_SQUARE_SIZE_M = 0.025
+FIXED_CORNER_ORDER = "rotate180"
+FIXED_DETECTOR = "auto"
+FIXED_IMAGE_TOPIC = "/camera/color/image_raw"
+FIXED_CAMERA_INFO_TOPIC = "/camera/color/camera_info"
+FIXED_FRAMES = 20
+FIXED_SAMPLE_PERIOD_SEC = 0.25
+FIXED_WAIT_SEC = 30.0
+FIXED_MIN_BOARD_AREA_PX = 1000.0
+FIXED_MAX_PNP_RMS_PX = 1.5
+FIXED_CAMERA_ON_BOARD_SIDE = "positive"
+FIXED_MIN_SAMPLES = 1
+FIXED_POSE_OUTLIER_M = 0.05
+FIXED_POSE_OUTLIER_DEG = 5.0
+FIXED_GLOBAL_REFINE = "auto"
+FIXED_REFINE_LOSS = "soft_l1"
+FIXED_LOSS_SCALE_PX = 1.0
+FIXED_MAX_REFINE_ITERATIONS = 100
+DEFAULT_BOARD_CENTER_XYZ = np.array([1.20, 0.0, -0.02], dtype=np.float64)
+DEFAULT_BOARD_SOURCE = "fixed_base_view_top_left_corner0_ground_board_center"
+
+
+@dataclass
+class Intrinsics:
+    camera_matrix: np.ndarray
+    dist_coeffs: np.ndarray
+    image_width: Optional[int] = None
+    image_height: Optional[int] = None
+    source: str = ""
+
+
+@dataclass
+class Sample:
+    name: str
+    image_bgr: np.ndarray
+    base_to_board: np.ndarray
+    image_path: Optional[Path] = None
+
+
+@dataclass
+class PnpResult:
+    sample_name: str
+    accepted: bool
+    reason: str
+    corners_uv: Optional[np.ndarray] = None
+    raw_corners_uv: Optional[np.ndarray] = None
+    detector: str = ""
+    board_area_px: float = 0.0
+    pnp_method: str = ""
+    pnp_rms_px: float = float("nan")
+    final_rms_px: float = float("nan")
+    board_to_camera_z_m: float = float("nan")
+    base_to_board: Optional[np.ndarray] = None
+    camera_to_board: Optional[np.ndarray] = None
+    base_to_camera: Optional[np.ndarray] = None
+    image_path: Optional[Path] = None
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _as_float_list(values: Any, expected: Optional[int] = None, label: str = "values") -> List[float]:
+    if values is None:
+        result: List[float] = []
+    elif isinstance(values, str):
+        result = [float(item) for item in values.replace(",", " ").split() if item]
+    else:
+        result = [float(item) for item in values]
+    if expected is not None and len(result) != expected:
+        raise ValueError(f"{label} must contain {expected} numeric values, got {len(result)}")
+    return result
+
+
+def rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ ry @ rx
+
+
+def matrix_to_rpy(rotation: np.ndarray) -> np.ndarray:
+    r = np.asarray(rotation, dtype=np.float64).reshape(3, 3)
+    sy = math.hypot(float(r[0, 0]), float(r[1, 0]))
+    if sy > 1e-9:
+        roll = math.atan2(float(r[2, 1]), float(r[2, 2]))
+        pitch = math.atan2(float(-r[2, 0]), sy)
+        yaw = math.atan2(float(r[1, 0]), float(r[0, 0]))
+    else:
+        roll = math.atan2(float(-r[1, 2]), float(r[1, 1]))
+        pitch = math.atan2(float(-r[2, 0]), sy)
+        yaw = 0.0
+    return np.array([roll, pitch, yaw], dtype=np.float64)
+
+
+def quat_xyzw_to_matrix(quat: Sequence[float]) -> np.ndarray:
+    x, y, z, w = _as_float_list(quat, 4, "quaternion_xyzw")
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    if norm < 1e-12:
+        raise ValueError("quaternion norm is zero")
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def matrix_to_quat_xyzw(rotation: np.ndarray) -> np.ndarray:
+    r = np.asarray(rotation, dtype=np.float64).reshape(3, 3)
+    trace = float(np.trace(r))
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (r[2, 1] - r[1, 2]) / s
+        qy = (r[0, 2] - r[2, 0]) / s
+        qz = (r[1, 0] - r[0, 1]) / s
+    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        s = math.sqrt(1.0 + float(r[0, 0] - r[1, 1] - r[2, 2])) * 2.0
+        qw = (r[2, 1] - r[1, 2]) / s
+        qx = 0.25 * s
+        qy = (r[0, 1] + r[1, 0]) / s
+        qz = (r[0, 2] + r[2, 0]) / s
+    elif r[1, 1] > r[2, 2]:
+        s = math.sqrt(1.0 + float(r[1, 1] - r[0, 0] - r[2, 2])) * 2.0
+        qw = (r[0, 2] - r[2, 0]) / s
+        qx = (r[0, 1] + r[1, 0]) / s
+        qy = 0.25 * s
+        qz = (r[1, 2] + r[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + float(r[2, 2] - r[0, 0] - r[1, 1])) * 2.0
+        qw = (r[1, 0] - r[0, 1]) / s
+        qx = (r[0, 2] + r[2, 0]) / s
+        qy = (r[1, 2] + r[2, 1]) / s
+        qz = 0.25 * s
+    quat = np.array([qx, qy, qz, qw], dtype=np.float64)
+    return quat / np.linalg.norm(quat)
+
+
+def make_transform(rotation: np.ndarray, translation: Sequence[float]) -> np.ndarray:
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = np.asarray(rotation, dtype=np.float64).reshape(3, 3)
+    transform[:3, 3] = np.asarray(translation, dtype=np.float64).reshape(3)
+    return transform
+
+
+def invert_transform(transform: np.ndarray) -> np.ndarray:
+    src = np.asarray(transform, dtype=np.float64).reshape(4, 4)
+    dst = np.eye(4, dtype=np.float64)
+    rot = src[:3, :3]
+    trans = src[:3, 3]
+    dst[:3, :3] = rot.T
+    dst[:3, 3] = -rot.T @ trans
+    return dst
+
+
+def transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    return (transform[:3, :3] @ pts.T).T + transform[:3, 3]
+
+
+def ros_link_to_optical_transform() -> np.ndarray:
+    # T_link_optical: optical x=right -> -link_y, optical y=down -> -link_z,
+    # optical z=forward -> link_x.
+    rotation = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return make_transform(rotation, [0.0, 0.0, 0.0])
+
+
+def format_vec(values: Sequence[float], precision: int = 6) -> str:
+    return "[" + ", ".join(f"{float(v):.{precision}f}" for v in values) + "]"
+
+
+def format_urdf_origin(transform: np.ndarray) -> str:
+    xyz = transform[:3, 3]
+    rpy = matrix_to_rpy(transform[:3, :3])
+    xyz_text = " ".join(f"{float(value):.9f}" for value in xyz)
+    rpy_text = " ".join(f"{float(value):.9f}" for value in rpy)
+    return f'<origin xyz="{xyz_text}" rpy="{rpy_text}"/>'
+
+
+def transform_to_yaml_node(transform: np.ndarray) -> Dict[str, Any]:
+    rpy = matrix_to_rpy(transform[:3, :3])
+    quat = matrix_to_quat_xyzw(transform[:3, :3])
+    return {
+        "xyz_m": [float(v) for v in transform[:3, 3]],
+        "rpy_rad": [float(v) for v in rpy],
+        "quaternion_xyzw": [float(v) for v in quat],
+        "matrix_4x4": [[float(v) for v in row] for row in transform],
+        "urdf_origin": format_urdf_origin(transform),
+    }
+
+
+def transform_with_source_to_yaml_node(transform: np.ndarray, source: str) -> Dict[str, Any]:
+    node = transform_to_yaml_node(transform)
+    node["source"] = source
+    return node
+
+
+def parse_pose_node(node: Any, label: str) -> np.ndarray:
+    if node is None:
+        raise ValueError(f"{label} is required")
+    if isinstance(node, (list, tuple, np.ndarray)):
+        values = _as_float_list(node, None, label)
+        if len(values) == 16:
+            return np.asarray(values, dtype=np.float64).reshape(4, 4)
+        if len(values) == 7:
+            return make_transform(quat_xyzw_to_matrix(values[3:7]), values[0:3])
+        if len(values) == 6:
+            return make_transform(rpy_to_matrix(values[3], values[4], values[5]), values[0:3])
+        raise ValueError(f"{label} list must contain 6, 7, or 16 values")
+    if not isinstance(node, dict):
+        raise ValueError(f"{label} must be a mapping or numeric list")
+
+    matrix = node.get("matrix_4x4", node.get("matrix", None))
+    if matrix is not None:
+        arr = np.asarray(matrix, dtype=np.float64)
+        if arr.size != 16:
+            raise ValueError(f"{label}.matrix_4x4 must contain 16 values")
+        return arr.reshape(4, 4)
+
+    xyz = node.get("xyz_m", node.get("xyz", node.get("translation", None)))
+    if xyz is None:
+        raise ValueError(f"{label} must contain xyz_m/xyz/translation or matrix_4x4")
+    xyz_values = _as_float_list(xyz, 3, f"{label}.xyz_m")
+
+    quat = node.get("quaternion_xyzw", node.get("quat_xyzw", None))
+    if quat is not None:
+        return make_transform(quat_xyzw_to_matrix(quat), xyz_values)
+
+    rpy = node.get("rpy_rad", node.get("rpy", None))
+    if rpy is None:
+        rpy = [0.0, 0.0, 0.0]
+    rpy_values = _as_float_list(rpy, 3, f"{label}.rpy_rad")
+    return make_transform(rpy_to_matrix(rpy_values[0], rpy_values[1], rpy_values[2]), xyz_values)
+
+
+def has_nonzero_values(values: Optional[Sequence[float]], tol: float = 1e-12) -> bool:
+    if values is None:
+        return False
+    return any(abs(float(value)) > tol for value in values)
+
+
+def resolve_cli_base_to_board(args: argparse.Namespace) -> Tuple[np.ndarray, str]:
+    xyz = _as_float_list(args.base_to_board_xyz, 3, "--base-to-board-xyz")
+    source = DEFAULT_BOARD_SOURCE
+    if np.linalg.norm(np.asarray(xyz, dtype=np.float64) - DEFAULT_BOARD_CENTER_XYZ) > 1e-12:
+        source = "manual_board_center_xyz"
+    return make_transform(np.eye(3, dtype=np.float64), xyz), source
+
+
+def _node_data(node: Any) -> Any:
+    if isinstance(node, dict) and "data" in node:
+        return node["data"]
+    return node
+
+
+def load_intrinsics_yaml(path: str) -> Intrinsics:
+    yaml_path = Path(os.path.expanduser(path)).resolve()
+    with yaml_path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+
+    matrix_data = None
+    dist_data: Any = []
+    width = data.get("image_width", data.get("width", None))
+    height = data.get("image_height", data.get("height", None))
+
+    if "camera_matrix" in data:
+        matrix_data = _node_data(data["camera_matrix"])
+        dist_data = _node_data(data.get("distortion_coefficients", []))
+    elif "K" in data:
+        matrix_data = data["K"]
+        dist_data = data.get("D", [])
+    elif all(key in data for key in ("fx", "fy", "cx", "cy")):
+        fx, fy, cx, cy = float(data["fx"]), float(data["fy"]), float(data["cx"]), float(data["cy"])
+        camera_matrix = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist_coeffs = np.asarray(data.get("dist", data.get("D", [])), dtype=np.float64).reshape(-1)
+        return Intrinsics(camera_matrix, dist_coeffs, width, height, str(yaml_path))
+
+    if matrix_data is None:
+        raise ValueError(f"Unsupported intrinsics YAML format: {yaml_path}")
+
+    camera_matrix = np.asarray(matrix_data, dtype=np.float64).reshape(3, 3)
+    dist_coeffs = np.asarray(dist_data, dtype=np.float64).reshape(-1)
+    if dist_coeffs.size == 0:
+        dist_coeffs = np.zeros((5,), dtype=np.float64)
+    return Intrinsics(
+        camera_matrix=camera_matrix,
+        dist_coeffs=dist_coeffs,
+        image_width=int(width) if width is not None else None,
+        image_height=int(height) if height is not None else None,
+        source=str(yaml_path),
+    )
+
+
+def intrinsics_from_args(args: argparse.Namespace) -> Optional[Intrinsics]:
+    if args.intrinsics_yaml:
+        return load_intrinsics_yaml(args.intrinsics_yaml)
+    if args.fx is None or args.fy is None or args.cx is None or args.cy is None:
+        return None
+    camera_matrix = np.array(
+        [[float(args.fx), 0.0, float(args.cx)], [0.0, float(args.fy), float(args.cy)], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    dist_coeffs = np.asarray(_as_float_list(args.dist or [], None, "--dist"), dtype=np.float64).reshape(-1)
+    if dist_coeffs.size == 0:
+        dist_coeffs = np.zeros((5,), dtype=np.float64)
+    return Intrinsics(camera_matrix, dist_coeffs, source="command_line")
+
+
+def build_board_points(cols: int, rows: int, square_size_m: float) -> np.ndarray:
+    if cols < 2 or rows < 2:
+        raise ValueError("chessboard must have at least 2x2 inner corners")
+    # Fixed board definition:
+    # - board origin is the chessboard center
+    # - board frame is aligned with base_link when laid flat on the ground
+    # - corner 0 is the top-left inner corner in base_link view
+    # - indices grow left->right across each row, then top->bottom toward the robot
+    points = np.zeros((cols * rows, 3), dtype=np.float64)
+    x_values = ((float(rows) - 1.0) * 0.5 - np.arange(rows, dtype=np.float64)) * float(square_size_m)
+    y_values = ((float(cols) - 1.0) * 0.5 - np.arange(cols, dtype=np.float64)) * float(square_size_m)
+    index = 0
+    for row_idx in range(rows):
+        for col_idx in range(cols):
+            points[index, 0] = x_values[row_idx]
+            points[index, 1] = y_values[col_idx]
+            index += 1
+    return points
+
+
+def reorder_corners(corners_uv: np.ndarray, cols: int, rows: int, order: str) -> np.ndarray:
+    grid = np.asarray(corners_uv, dtype=np.float64).reshape(rows, cols, 2)
+    if order == "opencv":
+        ordered = grid
+    elif order == "rotate180":
+        ordered = grid[::-1, ::-1]
+    elif order in ("flip_x", "flip_cols"):
+        ordered = grid[:, ::-1]
+    elif order in ("flip_y", "flip_rows"):
+        ordered = grid[::-1, :]
+    else:
+        raise ValueError(f"Unsupported corner order: {order}")
+    return ordered.reshape(rows * cols, 2)
+
+
+def detect_chessboard(
+    image_bgr: np.ndarray,
+    cols: int,
+    rows: int,
+    detector: str,
+    corner_order: str,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], str, float]:
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    pattern_size = (int(cols), int(rows))
+    methods: List[str]
+    if detector == "auto":
+        methods = ["sb", "legacy"]
+    else:
+        methods = [detector]
+
+    for method in methods:
+        if method == "sb":
+            if not hasattr(cv2, "findChessboardCornersSB"):
+                continue
+            flags = 0
+            for name in ("CALIB_CB_NORMALIZE_IMAGE", "CALIB_CB_EXHAUSTIVE", "CALIB_CB_ACCURACY"):
+                if hasattr(cv2, name):
+                    flags |= int(getattr(cv2, name))
+            ok, corners = cv2.findChessboardCornersSB(gray, pattern_size, flags=flags)
+            if ok and corners is not None and len(corners) == cols * rows:
+                raw = corners.reshape(-1, 2).astype(np.float64)
+                ordered = reorder_corners(raw, cols, rows, corner_order)
+                area = float(cv2.contourArea(cv2.convexHull(ordered.astype(np.float32))))
+                return ordered, raw, "findChessboardCornersSB", area
+
+        if method == "legacy":
+            flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+            if hasattr(cv2, "CALIB_CB_FILTER_QUADS"):
+                flags |= int(cv2.CALIB_CB_FILTER_QUADS)
+            ok, corners = cv2.findChessboardCorners(gray, pattern_size, flags=flags)
+            if ok and corners is not None and len(corners) == cols * rows:
+                criteria = (
+                    cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+                    80,
+                    1e-4,
+                )
+                refined = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+                raw = refined.reshape(-1, 2).astype(np.float64)
+                ordered = reorder_corners(raw, cols, rows, corner_order)
+                area = float(cv2.contourArea(cv2.convexHull(ordered.astype(np.float32))))
+                return ordered, raw, "findChessboardCorners+cornerSubPix", area
+
+    return None, None, "", 0.0
+
+
+def project_camera_points(points_camera: np.ndarray, intrinsics: Intrinsics) -> np.ndarray:
+    projected, _ = cv2.projectPoints(
+        np.asarray(points_camera, dtype=np.float64).reshape(-1, 3),
+        np.zeros((3, 1), dtype=np.float64),
+        np.zeros((3, 1), dtype=np.float64),
+        intrinsics.camera_matrix.astype(np.float64),
+        intrinsics.dist_coeffs.astype(np.float64),
+    )
+    return projected.reshape(-1, 2)
+
+
+def pnp_rms_px(
+    object_points: np.ndarray,
+    image_points: np.ndarray,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+    intrinsics: Intrinsics,
+) -> float:
+    projected, _ = cv2.projectPoints(
+        object_points.astype(np.float64),
+        np.asarray(rvec, dtype=np.float64).reshape(3, 1),
+        np.asarray(tvec, dtype=np.float64).reshape(3, 1),
+        intrinsics.camera_matrix.astype(np.float64),
+        intrinsics.dist_coeffs.astype(np.float64),
+    )
+    delta = projected.reshape(-1, 2) - image_points.reshape(-1, 2)
+    return float(np.sqrt(np.mean(np.sum(delta * delta, axis=1))))
+
+
+def board_to_camera_z_m(camera_to_board: np.ndarray) -> float:
+    return float(invert_transform(camera_to_board)[2, 3])
+
+
+def board_side_matches(board_camera_z: float, preferred_side: str, tol: float = 1e-6) -> bool:
+    if preferred_side == "any":
+        return True
+    if preferred_side == "positive":
+        return bool(board_camera_z > tol)
+    if preferred_side == "negative":
+        return bool(board_camera_z < -tol)
+    raise ValueError(f"Unsupported board side preference: {preferred_side}")
+
+
+def board_side_label(board_camera_z: float, tol: float = 1e-6) -> str:
+    if board_camera_z > tol:
+        return "positive"
+    if board_camera_z < -tol:
+        return "negative"
+    return "plane"
+
+
+def solve_board_pose_pnp(
+    object_points: np.ndarray,
+    image_points: np.ndarray,
+    intrinsics: Intrinsics,
+    preferred_board_side: str,
+) -> Tuple[np.ndarray, float, str]:
+    obj = np.asarray(object_points, dtype=np.float64).reshape(-1, 3)
+    uv = np.asarray(image_points, dtype=np.float64).reshape(-1, 2)
+    raw_candidates: List[Tuple[np.ndarray, np.ndarray, int, str]] = []
+
+    if hasattr(cv2, "solvePnPGeneric") and hasattr(cv2, "SOLVEPNP_IPPE"):
+        try:
+            result = cv2.solvePnPGeneric(
+                obj,
+                uv,
+                intrinsics.camera_matrix.astype(np.float64),
+                intrinsics.dist_coeffs.astype(np.float64),
+                flags=cv2.SOLVEPNP_IPPE,
+            )
+            ok = bool(result[0])
+            rvecs = result[1] if len(result) > 1 else []
+            tvecs = result[2] if len(result) > 2 else []
+            if ok:
+                for rvec, tvec in zip(rvecs, tvecs):
+                    if not np.all(np.isfinite(rvec)) or not np.all(np.isfinite(tvec)):
+                        continue
+                    raw_candidates.append((np.asarray(rvec), np.asarray(tvec), 0, "IPPE"))
+        except cv2.error:
+            pass
+
+    try:
+        ok, rvec, tvec = cv2.solvePnP(
+            obj,
+            uv,
+            intrinsics.camera_matrix.astype(np.float64),
+            intrinsics.dist_coeffs.astype(np.float64),
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if ok and np.all(np.isfinite(rvec)) and np.all(np.isfinite(tvec)):
+            raw_candidates.append((np.asarray(rvec), np.asarray(tvec), 1, "ITERATIVE"))
+    except cv2.error:
+        pass
+
+    if not raw_candidates:
+        raise RuntimeError("cv2.solvePnP failed")
+
+    # (rms, positive_depth, board_side_ok, method_priority, rzz_sort, rvec, tvec, method, board_side_z)
+    candidates: List[Tuple[float, bool, bool, int, float, np.ndarray, np.ndarray, str, float]] = []
+
+    def append_candidate(rvec_value: np.ndarray, tvec_value: np.ndarray, method_priority: int, method_name: str) -> None:
+        if not np.all(np.isfinite(rvec_value)) or not np.all(np.isfinite(tvec_value)):
+            return
+        rms = pnp_rms_px(obj, uv, rvec_value, tvec_value, intrinsics)
+        if not math.isfinite(rms):
+            return
+        rot, _ = cv2.Rodrigues(np.asarray(rvec_value, dtype=np.float64).reshape(3, 1))
+        camera_to_board = make_transform(rot, np.asarray(tvec_value, dtype=np.float64).reshape(3))
+        cam_pts = transform_points(camera_to_board, obj)
+        positive_depth = bool(np.all(cam_pts[:, 2] > 1e-5))
+        board_side_z = board_to_camera_z_m(camera_to_board)
+        rzz_sort = 0.0 if method_name.startswith("ITERATIVE") else (1.0 if float(rot[2, 2]) > 0.0 else -1.0)
+        candidates.append(
+            (
+                rms,
+                positive_depth,
+                board_side_matches(board_side_z, preferred_board_side),
+                method_priority,
+                rzz_sort,
+                np.asarray(rvec_value, dtype=np.float64),
+                np.asarray(tvec_value, dtype=np.float64),
+                method_name,
+                board_side_z,
+            )
+        )
+
+    for raw_rvec, raw_tvec, method_priority, method_name in raw_candidates:
+        append_candidate(raw_rvec, raw_tvec, method_priority, method_name)
+        if hasattr(cv2, "solvePnPRefineLM"):
+            try:
+                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 80, 1e-9)
+                refined = cv2.solvePnPRefineLM(
+                    obj,
+                    uv,
+                    intrinsics.camera_matrix.astype(np.float64),
+                    intrinsics.dist_coeffs.astype(np.float64),
+                    np.asarray(raw_rvec, dtype=np.float64).reshape(3, 1).copy(),
+                    np.asarray(raw_tvec, dtype=np.float64).reshape(3, 1).copy(),
+                    criteria,
+                )
+                if isinstance(refined, tuple) and len(refined) >= 2:
+                    append_candidate(refined[0], refined[1], method_priority, f"{method_name}+LM")
+            except cv2.error:
+                pass
+        else:
+            try:
+                ok, refined_rvec, refined_tvec = cv2.solvePnP(
+                    obj,
+                    uv,
+                    intrinsics.camera_matrix.astype(np.float64),
+                    intrinsics.dist_coeffs.astype(np.float64),
+                    np.asarray(raw_rvec, dtype=np.float64).reshape(3, 1).copy(),
+                    np.asarray(raw_tvec, dtype=np.float64).reshape(3, 1).copy(),
+                    True,
+                    flags=cv2.SOLVEPNP_ITERATIVE,
+                )
+                if ok:
+                    append_candidate(refined_rvec, refined_tvec, method_priority, f"{method_name}+ITERATIVE")
+            except cv2.error:
+                pass
+
+    if not candidates:
+        raise RuntimeError("cv2.solvePnP produced no finite candidates")
+
+    candidates.sort(key=lambda item: (not item[1], not item[2], item[3], item[4], item[0]))
+    _rms0, positive, board_side_ok, _method_priority, _Rzz, rvec, tvec, method, board_side_z = candidates[0]
+    if not positive:
+        raise RuntimeError("PnP selected pose has non-positive board depth; check corner order or board pose")
+    if preferred_board_side != "any" and not board_side_ok:
+        raise RuntimeError(
+            "PnP selected pose places the camera on the wrong chessboard side: "
+            f"expected {preferred_board_side}, got {board_side_label(board_side_z)} "
+            f"(board_to_camera_z={board_side_z:.6f} m). Check board pose/orientation and corner order."
+        )
+
+    rvec = np.asarray(rvec, dtype=np.float64).reshape(3, 1).copy()
+    tvec = np.asarray(tvec, dtype=np.float64).reshape(3, 1).copy()
+
+    rms = pnp_rms_px(obj, uv, rvec, tvec, intrinsics)
+    rotation, _ = cv2.Rodrigues(rvec)
+    camera_to_board = make_transform(rotation, tvec.reshape(3))
+    cam_pts = transform_points(camera_to_board, obj)
+    if not bool(np.all(cam_pts[:, 2] > 1e-5)):
+        raise RuntimeError("Refined PnP pose has non-positive board depth; check corner order")
+    final_board_side_z = board_to_camera_z_m(camera_to_board)
+    if preferred_board_side != "any" and not board_side_matches(final_board_side_z, preferred_board_side):
+        raise RuntimeError(
+            "Selected PnP pose crossed to the wrong chessboard side after candidate scoring: "
+            f"expected {preferred_board_side}, got {board_side_label(final_board_side_z)} "
+            f"(board_to_camera_z={final_board_side_z:.6f} m)."
+        )
+    return camera_to_board, rms, method
+
+
+def process_sample(
+    sample: Sample,
+    board_points: np.ndarray,
+    intrinsics: Intrinsics,
+    args: argparse.Namespace,
+) -> PnpResult:
+    result = PnpResult(
+        sample_name=sample.name,
+        accepted=False,
+        reason="not_processed",
+        base_to_board=sample.base_to_board,
+        image_path=sample.image_path,
+    )
+    corners, raw, detector_name, area = detect_chessboard(
+        sample.image_bgr,
+        args.cols,
+        args.rows,
+        args.detector,
+        args.corner_order,
+    )
+    result.raw_corners_uv = raw
+    result.corners_uv = corners
+    result.detector = detector_name
+    result.board_area_px = area
+
+    if corners is None:
+        result.reason = "chessboard_not_found"
+        return result
+    if area < float(args.min_board_area_px):
+        result.reason = f"board_area_too_small:{area:.1f}px2<threshold:{float(args.min_board_area_px):.1f}px2"
+        return result
+
+    try:
+        camera_to_board, rms, method = solve_board_pose_pnp(
+            board_points,
+            corners,
+            intrinsics,
+            args.camera_on_board_side,
+        )
+    except Exception as exc:
+        result.reason = f"pnp_failed:{type(exc).__name__}:{exc}"
+        return result
+
+    base_to_camera = sample.base_to_board @ invert_transform(camera_to_board)
+    result.camera_to_board = camera_to_board
+    result.base_to_camera = base_to_camera
+    result.pnp_rms_px = rms
+    result.pnp_method = method
+    result.board_to_camera_z_m = board_to_camera_z_m(camera_to_board)
+    if rms > float(args.max_pnp_rms_px):
+        result.reason = f"pnp_rms_too_high:{rms:.3f}px"
+        return result
+
+    result.accepted = True
+    result.reason = "ok"
+    return result
+
+
+def project_board_from_base_pose(
+    board_points: np.ndarray,
+    base_to_board: np.ndarray,
+    base_to_camera: np.ndarray,
+    intrinsics: Intrinsics,
+) -> np.ndarray:
+    base_points = transform_points(base_to_board, board_points)
+    camera_points = transform_points(invert_transform(base_to_camera), base_points)
+    return project_camera_points(camera_points, intrinsics)
+
+
+def final_rms_for_result(
+    result: PnpResult,
+    board_points: np.ndarray,
+    base_to_camera: np.ndarray,
+    intrinsics: Intrinsics,
+) -> float:
+    if result.corners_uv is None or result.base_to_board is None:
+        return float("nan")
+    projected = project_board_from_base_pose(board_points, result.base_to_board, base_to_camera, intrinsics)
+    delta = projected - result.corners_uv
+    return float(np.sqrt(np.mean(np.sum(delta * delta, axis=1))))
+
+
+def rotation_angle_deg(a: np.ndarray, b: np.ndarray) -> float:
+    delta = np.asarray(a, dtype=np.float64).reshape(3, 3).T @ np.asarray(b, dtype=np.float64).reshape(3, 3)
+    cos_value = max(-1.0, min(1.0, (float(np.trace(delta)) - 1.0) * 0.5))
+    return math.degrees(math.acos(cos_value))
+
+
+def weighted_quaternion_average(rotations: Sequence[np.ndarray], weights: np.ndarray) -> np.ndarray:
+    quats = [matrix_to_quat_xyzw(rot) for rot in rotations]
+    ref = quats[0]
+    aligned = []
+    for quat in quats:
+        aligned.append(-quat if float(np.dot(ref, quat)) < 0.0 else quat)
+    a = np.zeros((4, 4), dtype=np.float64)
+    for quat, weight in zip(aligned, weights):
+        a += float(weight) * np.outer(quat, quat)
+    eigen_values, eigen_vectors = np.linalg.eigh(a)
+    quat = eigen_vectors[:, int(np.argmax(eigen_values))]
+    if quat[3] < 0.0:
+        quat = -quat
+    return quat_xyzw_to_matrix(quat)
+
+
+def robust_pose_average(results: Sequence[PnpResult], args: argparse.Namespace) -> Tuple[np.ndarray, List[PnpResult]]:
+    valid = [item for item in results if item.accepted and item.base_to_camera is not None]
+    if not valid:
+        raise RuntimeError("No accepted samples available for pose averaging")
+
+    translations = np.asarray([item.base_to_camera[:3, 3] for item in valid], dtype=np.float64)
+    median_t = np.median(translations, axis=0)
+    dist = np.linalg.norm(translations - median_t.reshape(1, 3), axis=1)
+    inliers = [item for item, distance in zip(valid, dist) if distance <= float(args.pose_outlier_m)]
+
+    if not inliers:
+        inliers = valid
+
+    rotations_initial = [item.base_to_camera[:3, :3] for item in inliers]
+    weights_initial = np.ones((len(inliers),), dtype=np.float64)
+    mean_rotation = weighted_quaternion_average(rotations_initial, weights_initial)
+    filtered = [
+        item
+        for item in inliers
+        if rotation_angle_deg(mean_rotation, item.base_to_camera[:3, :3]) <= float(args.pose_outlier_deg)
+    ]
+    if filtered:
+        inliers = filtered
+
+    weights = np.asarray(
+        [1.0 / max(float(item.pnp_rms_px) ** 2, 1e-6) for item in inliers],
+        dtype=np.float64,
+    )
+    weights /= float(np.sum(weights))
+    translation = np.sum(
+        np.asarray([item.base_to_camera[:3, 3] for item in inliers], dtype=np.float64) * weights.reshape(-1, 1),
+        axis=0,
+    )
+    rotation = weighted_quaternion_average([item.base_to_camera[:3, :3] for item in inliers], weights)
+    return make_transform(rotation, translation), inliers
+
+
+def global_refine_pose(
+    initial_base_to_camera: np.ndarray,
+    results: Sequence[PnpResult],
+    board_points: np.ndarray,
+    intrinsics: Intrinsics,
+    args: argparse.Namespace,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    if args.global_refine == "off":
+        return initial_base_to_camera, {"enabled": False, "reason": "disabled"}
+
+    if len(results) < 2 and args.global_refine == "auto":
+        return initial_base_to_camera, {"enabled": False, "reason": "single_sample"}
+
+    try:
+        from scipy.optimize import least_squares
+    except Exception as exc:
+        if args.global_refine == "on":
+            raise RuntimeError("global refinement requires scipy.optimize.least_squares") from exc
+        return initial_base_to_camera, {"enabled": False, "reason": "scipy_unavailable"}
+
+    initial_rvec, _ = cv2.Rodrigues(initial_base_to_camera[:3, :3])
+    initial = np.concatenate([initial_rvec.reshape(3), initial_base_to_camera[:3, 3].reshape(3)])
+
+    point_sets: List[np.ndarray] = []
+    uv_sets: List[np.ndarray] = []
+    for item in results:
+        if not item.accepted or item.base_to_board is None or item.corners_uv is None:
+            continue
+        point_sets.append(transform_points(item.base_to_board, board_points))
+        uv_sets.append(np.asarray(item.corners_uv, dtype=np.float64).reshape(-1, 2))
+
+    if not point_sets:
+        return initial_base_to_camera, {"enabled": False, "reason": "no_refine_points"}
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        r_base_camera, _ = cv2.Rodrigues(x[:3].reshape(3, 1))
+        t_base_camera = x[3:6].reshape(3)
+        r_camera_base = r_base_camera.T
+        t_camera_base = -r_camera_base @ t_base_camera
+        rvec_camera_base, _ = cv2.Rodrigues(r_camera_base)
+        values: List[np.ndarray] = []
+        for points_base, observed_uv in zip(point_sets, uv_sets):
+            projected, _ = cv2.projectPoints(
+                points_base.astype(np.float64),
+                rvec_camera_base,
+                t_camera_base.reshape(3, 1),
+                intrinsics.camera_matrix.astype(np.float64),
+                intrinsics.dist_coeffs.astype(np.float64),
+            )
+            values.append((projected.reshape(-1, 2) - observed_uv).reshape(-1))
+        return np.concatenate(values)
+
+    before = residuals(initial)
+    fit = least_squares(
+        residuals,
+        initial,
+        loss=args.refine_loss,
+        f_scale=float(args.loss_scale_px),
+        max_nfev=int(args.max_refine_iterations),
+    )
+    after = residuals(fit.x)
+    refined_rotation, _ = cv2.Rodrigues(fit.x[:3].reshape(3, 1))
+    refined = make_transform(refined_rotation, fit.x[3:6])
+    return refined, {
+        "enabled": True,
+        "success": bool(fit.success),
+        "status": int(fit.status),
+        "message": str(fit.message),
+        "iterations": int(fit.nfev),
+        "initial_rms_px": float(np.sqrt(np.mean(before * before))),
+        "refined_rms_px": float(np.sqrt(np.mean(after * after))),
+    }
+
+
+def draw_corner_debug(
+    image_bgr: np.ndarray,
+    corners_uv: Optional[np.ndarray],
+    cols: int,
+    rows: int,
+    path: Path,
+    title: str,
+) -> None:
+    image = image_bgr.copy()
+    if corners_uv is not None:
+        corner_array = corners_uv.reshape(-1, 1, 2).astype(np.float32)
+        cv2.drawChessboardCorners(image, (cols, rows), corner_array, True)
+        label_indices = [0, cols - 1, (rows - 1) * cols, cols * rows - 1, (rows * cols) // 2]
+        for idx in label_indices:
+            point = tuple(np.round(corners_uv[idx]).astype(int))
+            cv2.circle(image, point, 7, (0, 0, 255), 2)
+            cv2.putText(image, str(idx), (point[0] + 8, point[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+    cv2.putText(image, title, (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), image)
+
+
+def draw_projection_debug(
+    image_bgr: np.ndarray,
+    detected_uv: np.ndarray,
+    projected_uv: np.ndarray,
+    cols: int,
+    rows: int,
+    path: Path,
+    title: str,
+) -> None:
+    image = image_bgr.copy()
+    label_indices = [0, cols - 1, (rows - 1) * cols, cols * rows - 1, (rows * cols) // 2]
+    for idx, point in enumerate(projected_uv):
+        p = tuple(np.round(point).astype(int))
+        cv2.circle(image, p, 4, (0, 255, 0), -1)
+        if idx in label_indices:
+            cv2.putText(image, f"P{idx}", (p[0] + 6, p[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 180, 0), 2)
+    for idx, point in enumerate(detected_uv):
+        p = tuple(np.round(point).astype(int))
+        cv2.circle(image, p, 5, (0, 0, 255), 2)
+        if idx in label_indices:
+            cv2.putText(image, f"D{idx}", (p[0] + 6, p[1] + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 255), 2)
+    for projected, detected in zip(projected_uv, detected_uv):
+        cv2.line(image, tuple(np.round(projected).astype(int)), tuple(np.round(detected).astype(int)), (255, 255, 0), 1)
+    cv2.putText(image, title, (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), image)
+
+
+def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsics], base_to_board: np.ndarray) -> Tuple[List[Sample], Intrinsics]:
+    try:
+        import rclpy
+        from cv_bridge import CvBridge
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CameraInfo
+        from sensor_msgs.msg import Image as ROSImage
+    except Exception as exc:
+        raise RuntimeError("ROS mode requires rclpy, sensor_msgs, and cv_bridge") from exc
+
+    class Collector(Node):
+        def __init__(self) -> None:
+            super().__init__("pnp_chessboard_extrinsic_collector")
+            self.bridge = CvBridge()
+            self.intrinsics = intrinsics
+            self.samples: List[Sample] = []
+            self.last_capture = 0.0
+            self.create_subscription(ROSImage, args.image_topic, self.image_callback, qos_profile_sensor_data)
+            if self.intrinsics is None:
+                self.create_subscription(CameraInfo, args.camera_info_topic, self.info_callback, qos_profile_sensor_data)
+            self.get_logger().info(f"image_topic={args.image_topic}")
+            if self.intrinsics is None:
+                self.get_logger().info(f"camera_info_topic={args.camera_info_topic}")
+
+        def info_callback(self, msg: Any) -> None:
+            if self.intrinsics is not None:
+                return
+            k = list(msg.k)
+            if len(k) >= 9 and k[0] > 0.0 and k[4] > 0.0:
+                camera_matrix = np.array([[k[0], 0.0, k[2]], [0.0, k[4], k[5]], [0.0, 0.0, 1.0]], dtype=np.float64)
+                dist_coeffs = np.asarray(list(msg.d), dtype=np.float64).reshape(-1)
+                if dist_coeffs.size == 0:
+                    dist_coeffs = np.zeros((5,), dtype=np.float64)
+                self.intrinsics = Intrinsics(
+                    camera_matrix=camera_matrix,
+                    dist_coeffs=dist_coeffs,
+                    image_width=int(getattr(msg, "width", 0)) or None,
+                    image_height=int(getattr(msg, "height", 0)) or None,
+                    source=f"ROS:{args.camera_info_topic}",
+                )
+                self.get_logger().info(
+                    f"CameraInfo loaded fx={k[0]:.3f} fy={k[4]:.3f} cx={k[2]:.3f} cy={k[5]:.3f}"
+                )
+
+        def image_callback(self, msg: Any) -> None:
+            if self.intrinsics is None:
+                return
+            if len(self.samples) >= int(args.frames):
+                return
+            now = time.monotonic()
+            if now - self.last_capture < float(args.sample_period_sec):
+                return
+            image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+            sample_index = len(self.samples) + 1
+            self.samples.append(
+                Sample(
+                    name=f"ros_{sample_index:03d}",
+                    image_bgr=image,
+                    image_path=None,
+                    base_to_board=base_to_board,
+                )
+            )
+            self.last_capture = now
+            self.get_logger().info(f"captured frame {sample_index}/{int(args.frames)}")
+
+    rclpy.init(args=None)
+    node = Collector()
+    deadline = time.monotonic() + float(args.wait_sec)
+    try:
+        while rclpy.ok() and time.monotonic() < deadline and len(node.samples) < int(args.frames):
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if node.intrinsics is None:
+            raise RuntimeError("Timed out waiting for CameraInfo")
+        if not node.samples:
+            raise RuntimeError("Timed out waiting for RGB frames")
+        return node.samples, node.intrinsics
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def build_result_yaml(
+    all_results: Sequence[PnpResult],
+    inliers: Sequence[PnpResult],
+    base_to_camera_optical: np.ndarray,
+    base_to_board: np.ndarray,
+    base_to_board_source: str,
+    board_points: np.ndarray,
+    intrinsics: Intrinsics,
+    args: argparse.Namespace,
+    refine_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    link_to_optical = ros_link_to_optical_transform()
+    base_to_camera_link = base_to_camera_optical @ invert_transform(link_to_optical)
+
+    accepted_rms = [float(item.pnp_rms_px) for item in all_results if item.accepted]
+    final_rms = [float(item.final_rms_px) for item in inliers if math.isfinite(float(item.final_rms_px))]
+    translations = np.asarray([item.base_to_camera[:3, 3] for item in inliers if item.base_to_camera is not None], dtype=np.float64)
+    spread_m = {}
+    if translations.size:
+        median_t = np.median(translations, axis=0)
+        distances = np.linalg.norm(translations - median_t.reshape(1, 3), axis=1)
+        spread_m = {
+            "median_xyz_m": [float(v) for v in median_t],
+            "max_distance_from_median_m": float(np.max(distances)),
+            "median_distance_from_median_m": float(np.median(distances)),
+        }
+
+    per_sample = []
+    inlier_ids = {id(item) for item in inliers}
+    for item in all_results:
+        node: Dict[str, Any] = {
+            "name": item.sample_name,
+            "accepted": bool(id(item) in inlier_ids),
+            "initially_accepted": bool(item.accepted),
+            "reason": item.reason,
+            "detector": item.detector,
+            "board_area_px2": float(item.board_area_px),
+            "pnp_method": item.pnp_method,
+            "pnp_rms_px": None if not math.isfinite(float(item.pnp_rms_px)) else float(item.pnp_rms_px),
+            "final_rms_px": None if not math.isfinite(float(item.final_rms_px)) else float(item.final_rms_px),
+            "board_to_camera_z_m": None if not math.isfinite(float(item.board_to_camera_z_m)) else float(item.board_to_camera_z_m),
+            "image_path": str(item.image_path) if item.image_path else "",
+        }
+        if item.base_to_board is not None:
+            node["base_to_board"] = transform_to_yaml_node(item.base_to_board)
+        if item.camera_to_board is not None:
+            node["camera_to_board_pnp"] = transform_to_yaml_node(item.camera_to_board)
+        if item.base_to_camera is not None:
+            node["base_to_camera_from_sample"] = transform_to_yaml_node(item.base_to_camera)
+        per_sample.append(node)
+
+    data: Dict[str, Any] = {
+        "created_unix_time": float(time.time()),
+        "created_iso8601": _now_iso(),
+        "method": "fixed_board_multiframe_chessboard_solvepnp",
+        "notes": [
+            "OpenCV solvePnP camera frame is treated as the ROS optical camera frame.",
+            "Board frame origin is the chessboard center.",
+            "Board frame is aligned with base_link on the ground; corner 0 is the top-left inner corner in base_link view.",
+            "This run assumes the chessboard stayed fixed at one measured base_to_board pose.",
+        ],
+        "pattern": {
+            "inner_corners": [int(args.cols), int(args.rows)],
+            "square_size_m": float(args.square_size_m),
+            "board_frame": (
+                "origin at chessboard center; +x forward in base_link; +y left in base_link; "
+                "+z up; index 0 is top-left in base_link view"
+            ),
+            "corner_order": args.corner_order,
+            "expected_camera_side": args.camera_on_board_side,
+        },
+        "assumed_base_to_board": transform_with_source_to_yaml_node(base_to_board, base_to_board_source),
+        "camera_intrinsics": {
+            "source": intrinsics.source,
+            "image_width": intrinsics.image_width,
+            "image_height": intrinsics.image_height,
+            "camera_matrix": [[float(v) for v in row] for row in intrinsics.camera_matrix],
+            "dist_coeffs": [float(v) for v in intrinsics.dist_coeffs.reshape(-1)],
+        },
+        "quality": {
+            "total_samples": int(len(all_results)),
+            "accepted_after_pnp_filter": int(len([item for item in all_results if item.accepted])),
+            "accepted_after_pose_filter": int(len(inliers)),
+            "median_pnp_rms_px": None if not accepted_rms else float(np.median(np.asarray(accepted_rms))),
+            "median_final_rms_px": None if not final_rms else float(np.median(np.asarray(final_rms))),
+            "max_final_rms_px": None if not final_rms else float(np.max(np.asarray(final_rms))),
+            "pose_spread": spread_m,
+            "global_refinement": refine_info,
+        },
+        "estimated_camera_optical_in_base": transform_to_yaml_node(base_to_camera_optical),
+        "estimated_camera_link_in_base": transform_to_yaml_node(base_to_camera_link),
+        "per_sample": per_sample,
+    }
+    return data
+
+
+def write_debug_images(
+    results: Sequence[PnpResult],
+    samples_by_name: Dict[str, Sample],
+    board_points: np.ndarray,
+    base_to_camera: np.ndarray,
+    intrinsics: Intrinsics,
+    args: argparse.Namespace,
+) -> None:
+    if args.no_debug_images:
+        return
+    debug_dir = Path(args.debug_dir).expanduser().resolve()
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    for item in results:
+        sample = samples_by_name.get(item.sample_name)
+        if sample is None:
+            continue
+        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in item.sample_name)
+        draw_corner_debug(
+            sample.image_bgr,
+            item.corners_uv,
+            args.cols,
+            args.rows,
+            debug_dir / f"{safe_name}_corners.jpg",
+            f"{item.sample_name} {item.reason}",
+        )
+        if item.corners_uv is not None and item.base_to_board is not None:
+            projected = project_board_from_base_pose(board_points, item.base_to_board, base_to_camera, intrinsics)
+            rms = final_rms_for_result(item, board_points, base_to_camera, intrinsics)
+            draw_projection_debug(
+                sample.image_bgr,
+                item.corners_uv,
+                projected,
+                args.cols,
+                args.rows,
+                debug_dir / f"{safe_name}_projection.jpg",
+                f"{item.sample_name} final_rms={rms:.3f}px",
+            )
+
+
+def print_pose_summary(label: str, transform: np.ndarray) -> None:
+    xyz = transform[:3, 3]
+    rpy = matrix_to_rpy(transform[:3, :3])
+    quat = matrix_to_quat_xyzw(transform[:3, :3])
+    print(f"{label} xyz_m: {format_vec(xyz)}", flush=True)
+    print(f"{label} rpy_rad: {format_vec(rpy, 9)}", flush=True)
+    print(f"{label} quat_xyzw: {format_vec(quat, 9)}", flush=True)
+
+
+def print_summary(output_yaml: Path, all_results: Sequence[PnpResult], inliers: Sequence[PnpResult], transform: np.ndarray) -> None:
+    accepted = [item for item in all_results if item.accepted]
+    base_to_camera_optical = transform
+    base_to_camera_link = base_to_camera_optical @ invert_transform(ros_link_to_optical_transform())
+    print("\n========== Calibration Summary ==========", flush=True)
+    print(f"samples: total={len(all_results)}, pnp_ok={len(accepted)}, pose_inliers={len(inliers)}", flush=True)
+    if accepted:
+        print(f"median PnP RMS: {float(np.median([item.pnp_rms_px for item in accepted])):.4f} px", flush=True)
+    if inliers and all(math.isfinite(float(item.final_rms_px)) for item in inliers):
+        print(f"median final RMS: {float(np.median([item.final_rms_px for item in inliers])):.4f} px", flush=True)
+    print_pose_summary("base -> camera_link", base_to_camera_link)
+    print_pose_summary("base -> camera_optical", base_to_camera_optical)
+    print(f"URDF link origin: {format_urdf_origin(base_to_camera_link)}", flush=True)
+    print(f"URDF optical origin: {format_urdf_origin(base_to_camera_optical)}", flush=True)
+    print(f"wrote: {output_yaml}", flush=True)
+
+
+def run_self_test() -> int:
+    intr = Intrinsics(
+        camera_matrix=np.array([[620.0, 0.0, 320.0], [0.0, 618.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+        dist_coeffs=np.zeros((5,), dtype=np.float64),
+        source="self_test",
+    )
+    class Args:
+        cols = 9
+        rows = 6
+        square_size_m = 0.025
+
+    board_points = build_board_points(Args.cols, Args.rows, Args.square_size_m)
+    base_to_board = make_transform(rpy_to_matrix(0.0, 0.0, 0.0), [0.04, -0.0425, 0.10])
+    rotation_base_camera = np.array(
+        [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        dtype=np.float64,
+    )
+    expected_base_to_camera = make_transform(rotation_base_camera, [0.14, 0.02, 0.96])
+    camera_to_board = invert_transform(expected_base_to_camera) @ base_to_board
+    board_in_camera = transform_points(camera_to_board, board_points)
+    corners = project_camera_points(board_in_camera, intr)
+    solved_camera_to_board, rms, _method = solve_board_pose_pnp(board_points, corners, intr, "positive")
+    solved_base_to_camera = base_to_board @ invert_transform(solved_camera_to_board)
+    translation_error = float(np.linalg.norm(solved_base_to_camera[:3, 3] - expected_base_to_camera[:3, 3]))
+    rotation_error = rotation_angle_deg(solved_base_to_camera[:3, :3], expected_base_to_camera[:3, :3])
+    board_side_z = board_to_camera_z_m(solved_camera_to_board)
+    print(f"self-test rms={rms:.8f}px translation_error={translation_error:.10f}m rotation_error={rotation_error:.10f}deg")
+    print(f"self-test board_to_camera_z={board_side_z:.10f}m")
+    if translation_error > 1e-7 or rotation_error > 1e-5 or board_side_z <= 0.0:
+        return 1
+    return 0
+
+
+def apply_fixed_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    args.intrinsics_yaml = ""
+    args.fx = None
+    args.fy = None
+    args.cx = None
+    args.cy = None
+    args.dist = []
+    args.cols = FIXED_BOARD_COLS
+    args.rows = FIXED_BOARD_ROWS
+    args.square_size_m = FIXED_SQUARE_SIZE_M
+    args.corner_order = FIXED_CORNER_ORDER
+    args.detector = FIXED_DETECTOR
+    args.image_topic = FIXED_IMAGE_TOPIC
+    args.camera_info_topic = FIXED_CAMERA_INFO_TOPIC
+    args.frames = FIXED_FRAMES
+    args.sample_period_sec = FIXED_SAMPLE_PERIOD_SEC
+    args.wait_sec = FIXED_WAIT_SEC
+    args.min_board_area_px = FIXED_MIN_BOARD_AREA_PX
+    args.max_pnp_rms_px = FIXED_MAX_PNP_RMS_PX
+    args.camera_on_board_side = FIXED_CAMERA_ON_BOARD_SIDE
+    args.min_samples = FIXED_MIN_SAMPLES
+    args.pose_outlier_m = FIXED_POSE_OUTLIER_M
+    args.pose_outlier_deg = FIXED_POSE_OUTLIER_DEG
+    args.global_refine = FIXED_GLOBAL_REFINE
+    args.refine_loss = FIXED_REFINE_LOSS
+    args.loss_scale_px = FIXED_LOSS_SCALE_PX
+    args.max_refine_iterations = FIXED_MAX_REFINE_ITERATIONS
+    return args
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Fixed-board calibration for the robot Gemini camera. "
+            "The board definition is fixed in code: board center on the ground, "
+            "corner 0 is the top-left inner corner in base_link view."
+        )
+    )
+    parser.add_argument(
+        "--base-to-board-xyz",
+        nargs=3,
+        type=float,
+        default=[float(v) for v in DEFAULT_BOARD_CENTER_XYZ],
+        help=(
+            "Board center in base_link, meters. Default is the robot ground pose "
+            "[1.20, 0.0, -0.02]. Only this pose parameter remains configurable."
+        ),
+    )
+    parser.add_argument("--output-yaml", default=str(DEFAULT_OUTPUT))
+    parser.add_argument("--debug-dir", default=str(DEFAULT_DEBUG_DIR))
+    parser.add_argument("--no-debug-images", action="store_true")
+    parser.add_argument("--self-test", action="store_true", help="Run a synthetic transform-direction self-test and exit.")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    args = apply_fixed_defaults(args)
+
+    if args.self_test:
+        return run_self_test()
+
+    intrinsics = intrinsics_from_args(args)
+    board_points = build_board_points(args.cols, args.rows, args.square_size_m)
+
+    base_to_board, base_to_board_source = resolve_cli_base_to_board(args)
+    samples, intrinsics = collect_ros_samples(args, intrinsics, base_to_board)
+
+    assert intrinsics is not None
+    print("[INFO] Calibration input", flush=True)
+    print(f"  samples={len(samples)}", flush=True)
+    print(f"  board={args.cols}x{args.rows}, square={args.square_size_m:.6f} m", flush=True)
+    print(f"  corner_order={args.corner_order}, detector={args.detector}", flush=True)
+    print(f"  camera_on_board_side={args.camera_on_board_side}", flush=True)
+    print(f"  base_to_board_source={base_to_board_source}", flush=True)
+    print(f"  base_to_board_xyz={format_vec(base_to_board[:3, 3])}", flush=True)
+    print("  board_definition=corner0_is_top_left_in_base_view, board_frame_aligned_with_base_on_ground", flush=True)
+    print(
+        "  intrinsics="
+        f"fx={intrinsics.camera_matrix[0,0]:.3f}, fy={intrinsics.camera_matrix[1,1]:.3f}, "
+        f"cx={intrinsics.camera_matrix[0,2]:.3f}, cy={intrinsics.camera_matrix[1,2]:.3f}",
+        flush=True,
+    )
+
+    results: List[PnpResult] = []
+    for sample in samples:
+        item = process_sample(sample, board_points, intrinsics, args)
+        results.append(item)
+        status = "OK" if item.accepted else "REJECT"
+        print(
+            f"[{status}] {sample.name}: reason={item.reason}, "
+            f"detector={item.detector or '-'}, area={item.board_area_px:.1f}px2, "
+            f"pnp_rms={item.pnp_rms_px:.4f}px",
+            flush=True,
+        )
+
+    accepted = [item for item in results if item.accepted]
+    if len(accepted) < int(args.min_samples):
+        raise RuntimeError(f"Only {len(accepted)} accepted samples; need at least {int(args.min_samples)}")
+
+    initial_pose, inliers = robust_pose_average(results, args)
+    refined_pose, refine_info = global_refine_pose(initial_pose, inliers, board_points, intrinsics, args)
+    for item in results:
+        if item.accepted:
+            item.final_rms_px = final_rms_for_result(item, board_points, refined_pose, intrinsics)
+
+    output_yaml = Path(args.output_yaml).expanduser().resolve()
+    output_yaml.parent.mkdir(parents=True, exist_ok=True)
+    result_yaml = build_result_yaml(
+        results,
+        inliers,
+        refined_pose,
+        base_to_board,
+        base_to_board_source,
+        board_points,
+        intrinsics,
+        args,
+        refine_info,
+    )
+    with output_yaml.open("w", encoding="utf-8") as handle:
+        yaml.safe_dump(result_yaml, handle, allow_unicode=True, sort_keys=False)
+
+    samples_by_name = {sample.name: sample for sample in samples}
+    write_debug_images(results, samples_by_name, board_points, refined_pose, intrinsics, args)
+    print_summary(output_yaml, results, inliers, refined_pose)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n[INFO] Interrupted", flush=True)
+        raise SystemExit(130)
