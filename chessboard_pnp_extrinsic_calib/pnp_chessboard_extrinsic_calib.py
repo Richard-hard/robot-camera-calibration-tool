@@ -11,6 +11,9 @@ Coordinate convention used by this script:
     into the camera optical frame before projection.
   - If T_base_board is known, the calibrated camera pose is:
         T_base_camera = T_base_board @ inverse(T_camera_board)
+  - If T_base_board is unknown, the calibrated pose is only relative to the
+    chessboard frame:
+        T_board_camera = inverse(T_camera_board)
   - The camera frame solved by OpenCV is the ROS optical camera frame
     (x right, y down, z forward).
 """
@@ -57,6 +60,7 @@ FIXED_LOSS_SCALE_PX = 1.0
 FIXED_MAX_REFINE_ITERATIONS = 100
 DEFAULT_BOARD_CENTER_XYZ = np.array([1.20, 0.0, -0.02], dtype=np.float64)
 DEFAULT_BOARD_SOURCE = "fixed_base_view_top_left_corner0_ground_board_center"
+FREE_BOARD_SOURCE = "free_board_reference_identity"
 
 
 @dataclass
@@ -292,12 +296,25 @@ def has_nonzero_values(values: Optional[Sequence[float]], tol: float = 1e-12) ->
     return any(abs(float(value)) > tol for value in values)
 
 
-def resolve_cli_base_to_board(args: argparse.Namespace) -> Tuple[np.ndarray, str]:
-    xyz = _as_float_list(args.base_to_board_xyz, 3, "--base-to-board-xyz")
-    source = DEFAULT_BOARD_SOURCE
-    if np.linalg.norm(np.asarray(xyz, dtype=np.float64) - DEFAULT_BOARD_CENTER_XYZ) > 1e-12:
-        source = "manual_board_center_xyz"
-    return make_transform(np.eye(3, dtype=np.float64), xyz), source
+def resolve_reference_to_board(args: argparse.Namespace) -> Tuple[np.ndarray, str, str]:
+    manual_xyz_supplied = args.base_to_board_xyz is not None
+    manual_rpy_nonzero = has_nonzero_values(args.base_to_board_rpy)
+    if bool(args.use_default_base_board_pose) and manual_xyz_supplied:
+        raise ValueError("--use-default-base-board-pose cannot be combined with --base-to-board-xyz")
+    if bool(args.use_default_base_board_pose) and manual_rpy_nonzero:
+        raise ValueError("--use-default-base-board-pose cannot be combined with --base-to-board-rpy")
+    if manual_rpy_nonzero and not manual_xyz_supplied:
+        raise ValueError("--base-to-board-rpy requires --base-to-board-xyz")
+
+    if bool(args.use_default_base_board_pose):
+        return make_transform(np.eye(3, dtype=np.float64), DEFAULT_BOARD_CENTER_XYZ), DEFAULT_BOARD_SOURCE, "base_link"
+
+    if manual_xyz_supplied:
+        xyz = _as_float_list(args.base_to_board_xyz, 3, "--base-to-board-xyz")
+        rpy = _as_float_list(args.base_to_board_rpy, 3, "--base-to-board-rpy")
+        return make_transform(rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz), "manual_base_to_board_pose", "base_link"
+
+    return np.eye(4, dtype=np.float64), FREE_BOARD_SOURCE, "chessboard"
 
 
 def _node_data(node: Any) -> Any:
@@ -364,9 +381,8 @@ def build_board_points(cols: int, rows: int, square_size_m: float) -> np.ndarray
         raise ValueError("chessboard must have at least 2x2 inner corners")
     # Fixed board definition:
     # - board origin is the chessboard center
-    # - board frame is aligned with base_link when laid flat on the ground
-    # - corner 0 is the top-left inner corner in base_link view
-    # - indices grow left->right across each row, then top->bottom toward the robot
+    # - corner 0 has positive board x/y
+    # - x decreases by row index and y decreases by column index
     points = np.zeros((cols * rows, 3), dtype=np.float64)
     x_values = ((float(rows) - 1.0) * 0.5 - np.arange(rows, dtype=np.float64)) * float(square_size_m)
     y_values = ((float(cols) - 1.0) * 0.5 - np.arange(cols, dtype=np.float64)) * float(square_size_m)
@@ -989,16 +1005,18 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
 def build_result_yaml(
     all_results: Sequence[PnpResult],
     inliers: Sequence[PnpResult],
-    base_to_camera_optical: np.ndarray,
-    base_to_board: np.ndarray,
-    base_to_board_source: str,
+    reference_to_camera_optical: np.ndarray,
+    reference_to_board: np.ndarray,
+    reference_to_board_source: str,
+    reference_frame: str,
     board_points: np.ndarray,
     intrinsics: Intrinsics,
     args: argparse.Namespace,
     refine_info: Dict[str, Any],
 ) -> Dict[str, Any]:
     link_to_optical = ros_link_to_optical_transform()
-    base_to_camera_link = base_to_camera_optical @ invert_transform(link_to_optical)
+    reference_to_camera_link = reference_to_camera_optical @ invert_transform(link_to_optical)
+    free_board_mode = reference_frame == "chessboard"
 
     accepted_rms = [float(item.pnp_rms_px) for item in all_results if item.accepted]
     final_rms = [float(item.final_rms_px) for item in inliers if math.isfinite(float(item.final_rms_px))]
@@ -1030,34 +1048,47 @@ def build_result_yaml(
             "image_path": str(item.image_path) if item.image_path else "",
         }
         if item.base_to_board is not None:
-            node["base_to_board"] = transform_to_yaml_node(item.base_to_board)
+            node["reference_to_board"] = transform_to_yaml_node(item.base_to_board)
+            if reference_frame == "base_link":
+                node["base_to_board"] = transform_to_yaml_node(item.base_to_board)
         if item.camera_to_board is not None:
             node["camera_to_board_pnp"] = transform_to_yaml_node(item.camera_to_board)
         if item.base_to_camera is not None:
-            node["base_to_camera_from_sample"] = transform_to_yaml_node(item.base_to_camera)
+            node["reference_to_camera_from_sample"] = transform_to_yaml_node(item.base_to_camera)
+            if reference_frame == "base_link":
+                node["base_to_camera_from_sample"] = transform_to_yaml_node(item.base_to_camera)
+            elif reference_frame == "chessboard":
+                node["chessboard_to_camera_from_sample"] = transform_to_yaml_node(item.base_to_camera)
         per_sample.append(node)
 
     data: Dict[str, Any] = {
         "created_unix_time": float(time.time()),
         "created_iso8601": _now_iso(),
-        "method": "fixed_board_multiframe_chessboard_solvepnp",
+        "method": "free_board_chessboard_solvepnp" if free_board_mode else "known_base_to_board_chessboard_solvepnp",
+        "calibration_mode": "free_board" if free_board_mode else "known_base_to_board",
+        "reference_frame": reference_frame,
         "notes": [
             "OpenCV solvePnP camera frame is treated as the ROS optical camera frame.",
             "Board frame origin is the chessboard center.",
-            "Board frame is aligned with base_link on the ground; corner 0 is the top-left inner corner in base_link view.",
-            "This run assumes the chessboard stayed fixed at one measured base_to_board pose.",
+            "Board corner 0 has positive board x/y; x decreases by row index and y decreases by column index.",
+            (
+                "Free-board mode estimates camera pose in the chessboard frame only; it does not estimate "
+                "base_link camera extrinsics."
+            )
+            if free_board_mode
+            else "This run assumes the chessboard stayed fixed at one measured base_to_board pose.",
         ],
         "pattern": {
             "inner_corners": [int(args.cols), int(args.rows)],
             "square_size_m": float(args.square_size_m),
             "board_frame": (
-                "origin at chessboard center; +x forward in base_link; +y left in base_link; "
-                "+z up; index 0 is top-left in base_link view"
+                "origin at chessboard center; +z normal follows the selected corner order; "
+                "corner 0 has positive x/y; x decreases by row and y decreases by column"
             ),
             "corner_order": args.corner_order,
             "expected_camera_side": args.camera_on_board_side,
         },
-        "assumed_base_to_board": transform_with_source_to_yaml_node(base_to_board, base_to_board_source),
+        "reference_to_board": transform_with_source_to_yaml_node(reference_to_board, reference_to_board_source),
         "camera_intrinsics": {
             "source": intrinsics.source,
             "image_width": intrinsics.image_width,
@@ -1075,10 +1106,18 @@ def build_result_yaml(
             "pose_spread": spread_m,
             "global_refinement": refine_info,
         },
-        "estimated_camera_optical_in_base": transform_to_yaml_node(base_to_camera_optical),
-        "estimated_camera_link_in_base": transform_to_yaml_node(base_to_camera_link),
+        "estimated_camera_optical_in_reference": transform_to_yaml_node(reference_to_camera_optical),
+        "estimated_camera_link_in_reference": transform_to_yaml_node(reference_to_camera_link),
         "per_sample": per_sample,
     }
+    if reference_frame == "base_link":
+        data["assumed_base_to_board"] = transform_with_source_to_yaml_node(reference_to_board, reference_to_board_source)
+        data["estimated_camera_optical_in_base"] = transform_to_yaml_node(reference_to_camera_optical)
+        data["estimated_camera_link_in_base"] = transform_to_yaml_node(reference_to_camera_link)
+    elif reference_frame == "chessboard":
+        data["estimated_camera_optical_in_chessboard"] = transform_to_yaml_node(reference_to_camera_optical)
+        data["estimated_camera_link_in_chessboard"] = transform_to_yaml_node(reference_to_camera_link)
+        data["estimated_chessboard_in_camera_optical"] = transform_to_yaml_node(invert_transform(reference_to_camera_optical))
     return data
 
 
@@ -1130,20 +1169,30 @@ def print_pose_summary(label: str, transform: np.ndarray) -> None:
     print(f"{label} quat_xyzw: {format_vec(quat, 9)}", flush=True)
 
 
-def print_summary(output_yaml: Path, all_results: Sequence[PnpResult], inliers: Sequence[PnpResult], transform: np.ndarray) -> None:
+def print_summary(
+    output_yaml: Path,
+    all_results: Sequence[PnpResult],
+    inliers: Sequence[PnpResult],
+    transform: np.ndarray,
+    reference_frame: str,
+) -> None:
     accepted = [item for item in all_results if item.accepted]
-    base_to_camera_optical = transform
-    base_to_camera_link = base_to_camera_optical @ invert_transform(ros_link_to_optical_transform())
+    reference_to_camera_optical = transform
+    reference_to_camera_link = reference_to_camera_optical @ invert_transform(ros_link_to_optical_transform())
     print("\n========== Calibration Summary ==========", flush=True)
+    print(f"reference_frame: {reference_frame}", flush=True)
     print(f"samples: total={len(all_results)}, pnp_ok={len(accepted)}, pose_inliers={len(inliers)}", flush=True)
     if accepted:
         print(f"median PnP RMS: {float(np.median([item.pnp_rms_px for item in accepted])):.4f} px", flush=True)
     if inliers and all(math.isfinite(float(item.final_rms_px)) for item in inliers):
         print(f"median final RMS: {float(np.median([item.final_rms_px for item in inliers])):.4f} px", flush=True)
-    print_pose_summary("base -> camera_link", base_to_camera_link)
-    print_pose_summary("base -> camera_optical", base_to_camera_optical)
-    print(f"URDF link origin: {format_urdf_origin(base_to_camera_link)}", flush=True)
-    print(f"URDF optical origin: {format_urdf_origin(base_to_camera_optical)}", flush=True)
+    print_pose_summary(f"{reference_frame} -> camera_link", reference_to_camera_link)
+    print_pose_summary(f"{reference_frame} -> camera_optical", reference_to_camera_optical)
+    if reference_frame == "base_link":
+        print(f"URDF link origin: {format_urdf_origin(reference_to_camera_link)}", flush=True)
+        print(f"URDF optical origin: {format_urdf_origin(reference_to_camera_optical)}", flush=True)
+    else:
+        print("base_link extrinsic: unavailable without a known base_link -> chessboard pose", flush=True)
     print(f"wrote: {output_yaml}", flush=True)
 
 
@@ -1213,20 +1262,33 @@ def apply_fixed_defaults(args: argparse.Namespace) -> argparse.Namespace:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Fixed-board calibration for the robot Gemini camera. "
-            "The board definition is fixed in code: board center on the ground, "
-            "corner 0 is the top-left inner corner in base_link view."
+            "Fixed-size 9x6, 25mm chessboard PnP calibration. "
+            "By default the board can be placed anywhere and the result is "
+            "chessboard -> camera. Provide a known base_link -> chessboard pose "
+            "only when robot base_link -> camera extrinsics are required."
         )
     )
     parser.add_argument(
         "--base-to-board-xyz",
         nargs=3,
         type=float,
-        default=[float(v) for v in DEFAULT_BOARD_CENTER_XYZ],
+        default=None,
         help=(
-            "Board center in base_link, meters. Default is the robot ground pose "
-            "[1.20, 0.0, -0.02]. Only this pose parameter remains configurable."
+            "Board origin in base_link, meters. When set, the script also writes "
+            "base_link -> camera extrinsics."
         ),
+    )
+    parser.add_argument(
+        "--base-to-board-rpy",
+        nargs=3,
+        type=float,
+        default=[0.0, 0.0, 0.0],
+        help="Board RPY in base_link, radians. Used only with --base-to-board-xyz.",
+    )
+    parser.add_argument(
+        "--use-default-base-board-pose",
+        action="store_true",
+        help="Use the historical robot ground pose base_link -> board xyz=[1.20, 0.0, -0.02], rpy=[0,0,0].",
     )
     parser.add_argument("--output-yaml", default=str(DEFAULT_OUTPUT))
     parser.add_argument("--debug-dir", default=str(DEFAULT_DEBUG_DIR))
@@ -1246,8 +1308,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     intrinsics = intrinsics_from_args(args)
     board_points = build_board_points(args.cols, args.rows, args.square_size_m)
 
-    base_to_board, base_to_board_source = resolve_cli_base_to_board(args)
-    samples, intrinsics = collect_ros_samples(args, intrinsics, base_to_board)
+    try:
+        reference_to_board, reference_to_board_source, reference_frame = resolve_reference_to_board(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    samples, intrinsics = collect_ros_samples(args, intrinsics, reference_to_board)
 
     assert intrinsics is not None
     print("[INFO] Calibration input", flush=True)
@@ -1255,9 +1320,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  board={args.cols}x{args.rows}, square={args.square_size_m:.6f} m", flush=True)
     print(f"  corner_order={args.corner_order}, detector={args.detector}", flush=True)
     print(f"  camera_on_board_side={args.camera_on_board_side}", flush=True)
-    print(f"  base_to_board_source={base_to_board_source}", flush=True)
-    print(f"  base_to_board_xyz={format_vec(base_to_board[:3, 3])}", flush=True)
-    print("  board_definition=corner0_is_top_left_in_base_view, board_frame_aligned_with_base_on_ground", flush=True)
+    print(f"  calibration_mode={'free_board' if reference_frame == 'chessboard' else 'known_base_to_board'}", flush=True)
+    print(f"  reference_frame={reference_frame}", flush=True)
+    print(f"  reference_to_board_source={reference_to_board_source}", flush=True)
+    print(f"  reference_to_board_xyz={format_vec(reference_to_board[:3, 3])}", flush=True)
+    if reference_frame == "chessboard":
+        print("  base_link_extrinsic=unavailable_without_known_base_to_board_pose", flush=True)
+    print("  board_definition=origin_at_center, fixed_9x6_inner_corners, square_0.025m", flush=True)
     print(
         "  intrinsics="
         f"fx={intrinsics.camera_matrix[0,0]:.3f}, fy={intrinsics.camera_matrix[1,1]:.3f}, "
@@ -1293,8 +1362,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         results,
         inliers,
         refined_pose,
-        base_to_board,
-        base_to_board_source,
+        reference_to_board,
+        reference_to_board_source,
+        reference_frame,
         board_points,
         intrinsics,
         args,
@@ -1305,7 +1375,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     samples_by_name = {sample.name: sample for sample in samples}
     write_debug_images(results, samples_by_name, board_points, refined_pose, intrinsics, args)
-    print_summary(output_yaml, results, inliers, refined_pose)
+    print_summary(output_yaml, results, inliers, refined_pose, reference_frame)
     return 0
 
 
