@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.bag
+*.db3
+*.mcap
+*.png
+*.jpg
+*.jpeg
+*.yaml
+*.json
+output/
+captures/
+debug/
+robot41_output/

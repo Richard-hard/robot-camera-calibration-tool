@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import glob
 import math
 import os
 import sys
@@ -37,7 +38,9 @@ import yaml
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = SCRIPT_DIR / "output" / "chessboard_extrinsic_result.yaml"
+DEFAULT_INTRINSICS_OUTPUT = SCRIPT_DIR / "output" / "camera_intrinsics.yaml"
 DEFAULT_DEBUG_DIR = SCRIPT_DIR / "output" / "debug"
+DEFAULT_INTRINSICS_DEBUG_DIR = SCRIPT_DIR / "output" / "debug_intrinsics"
 FIXED_BOARD_COLS = 9
 FIXED_BOARD_ROWS = 6
 FIXED_SQUARE_SIZE_M = 0.025
@@ -58,9 +61,117 @@ FIXED_GLOBAL_REFINE = "auto"
 FIXED_REFINE_LOSS = "soft_l1"
 FIXED_LOSS_SCALE_PX = 1.0
 FIXED_MAX_REFINE_ITERATIONS = 100
-DEFAULT_BOARD_CENTER_XYZ = np.array([1.20, 0.0, -0.02], dtype=np.float64)
-DEFAULT_BOARD_SOURCE = "fixed_base_view_top_left_corner0_ground_board_center"
+DEFAULT_BOARD_CENTER_XYZ = np.array([0.66, 0.0, 0.69], dtype=np.float64)
+DEFAULT_BOARD_SOURCE = "fixed_robot41_board_center_20260609"
 FREE_BOARD_SOURCE = "free_board_reference_identity"
+
+CAMERA_PROFILES: Dict[str, Dict[str, str]] = {
+    "orbbec": {
+        "image_topic": "/camera/color/image_raw",
+        "camera_info_topic": "/camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "orbbec_color",
+        "description": "Orbbec Gemini/Astra default ROS topics",
+    },
+    "gemini": {
+        "image_topic": "/camera/color/image_raw",
+        "camera_info_topic": "/camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "gemini_color",
+        "description": "Orbbec Gemini color camera",
+    },
+    "astra": {
+        "image_topic": "/camera/color/image_raw",
+        "camera_info_topic": "/camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "astra_color",
+        "description": "Orbbec/Astra color camera",
+    },
+    "realsense": {
+        "image_topic": "/camera/color/image_raw",
+        "camera_info_topic": "/camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "realsense_color",
+        "description": "Intel RealSense color stream with standard /camera namespace",
+    },
+    "realsense_d435": {
+        "image_topic": "/camera/color/image_raw",
+        "camera_info_topic": "/camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "realsense_d435_color",
+        "description": "Intel RealSense D435/D435i common color stream",
+    },
+    "realsense_d455": {
+        "image_topic": "/camera/color/image_raw",
+        "camera_info_topic": "/camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "realsense_d455_color",
+        "description": "Intel RealSense D455 common color stream",
+    },
+    "zed": {
+        "image_topic": "/zed/zed_node/rgb/image_rect_color",
+        "camera_info_topic": "/zed/zed_node/rgb/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "zed_rgb",
+        "description": "Stereolabs ZED ROS2 wrapper rectified RGB stream",
+    },
+    "zed2": {
+        "image_topic": "/zed2/zed_node/rgb/image_rect_color",
+        "camera_info_topic": "/zed2/zed_node/rgb/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "zed2_rgb",
+        "description": "Stereolabs ZED2/ZED2i ROS2 wrapper rectified RGB stream",
+    },
+    "zed2i": {
+        "image_topic": "/zed2i/zed_node/rgb/image_rect_color",
+        "camera_info_topic": "/zed2i/zed_node/rgb/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "zed2i_rgb",
+        "description": "Stereolabs ZED2i ROS2 wrapper rectified RGB stream",
+    },
+    "oak": {
+        "image_topic": "/oak/rgb/image_raw",
+        "camera_info_topic": "/oak/rgb/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "oak_rgb",
+        "description": "Luxonis OAK/DepthAI common RGB stream",
+    },
+    "kinect": {
+        "image_topic": "/rgb/image_raw",
+        "camera_info_topic": "/rgb/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "kinect_rgb",
+        "description": "Kinect-style RGB stream; override topics if the driver namespace differs",
+    },
+    "azure_kinect": {
+        "image_topic": "/rgb/image_raw",
+        "camera_info_topic": "/rgb/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "azure_kinect_rgb",
+        "description": "Azure Kinect RGB stream; override topics for k4a driver namespaces",
+    },
+    "uvc": {
+        "image_topic": "/image_raw",
+        "camera_info_topic": "/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "uvc_camera",
+        "description": "Generic USB/UVC monocular camera",
+    },
+    "hp60c": {
+        "image_topic": "/ascamera_hp60c/camera_publisher/rgb0/image",
+        "camera_info_topic": "/ascamera_hp60c/camera_publisher/rgb0/camera_info",
+        "qos": "reliable",
+        "camera_name": "hp60c_rgb0",
+        "description": "HP60C ascamera rgb0 stream; reliable QoS is required on current robots",
+    },
+    "custom": {
+        "image_topic": FIXED_IMAGE_TOPIC,
+        "camera_info_topic": FIXED_CAMERA_INFO_TOPIC,
+        "qos": "sensor_data",
+        "camera_name": "camera",
+        "description": "Use explicit --image-topic/--camera-info-topic overrides",
+    },
+}
 
 
 @dataclass
@@ -99,6 +210,21 @@ class PnpResult:
     image_path: Optional[Path] = None
 
 
+@dataclass
+class IntrinsicsViewResult:
+    sample_name: str
+    accepted: bool
+    reason: str
+    corners_uv: Optional[np.ndarray] = None
+    raw_corners_uv: Optional[np.ndarray] = None
+    detector: str = ""
+    board_area_px: float = 0.0
+    reprojection_rms_px: float = float("nan")
+    rvec: Optional[np.ndarray] = None
+    tvec: Optional[np.ndarray] = None
+    image_path: Optional[Path] = None
+
+
 def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -113,6 +239,55 @@ def _as_float_list(values: Any, expected: Optional[int] = None, label: str = "va
     if expected is not None and len(result) != expected:
         raise ValueError(f"{label} must contain {expected} numeric values, got {len(result)}")
     return result
+
+
+def _split_items(text: str) -> List[str]:
+    return [item.strip() for item in text.replace(",", " ").split() if item.strip()]
+
+
+def profile_names_text() -> str:
+    return ", ".join(sorted(CAMERA_PROFILES.keys()))
+
+
+def apply_camera_profile(args: argparse.Namespace) -> argparse.Namespace:
+    if bool(getattr(args, "list_camera_profiles", False)):
+        for name in sorted(CAMERA_PROFILES.keys()):
+            profile = CAMERA_PROFILES[name]
+            print(
+                f"{name}: image_topic={profile['image_topic']} "
+                f"camera_info_topic={profile['camera_info_topic']} "
+                f"qos={profile['qos']} - {profile['description']}",
+                flush=True,
+            )
+        raise SystemExit(0)
+
+    profile_name = str(getattr(args, "camera_profile", "orbbec") or "orbbec").lower()
+    if profile_name not in CAMERA_PROFILES:
+        raise ValueError(f"Unsupported camera profile '{profile_name}'. Available: {profile_names_text()}")
+    profile = CAMERA_PROFILES[profile_name]
+    args.camera_profile = profile_name
+    if not getattr(args, "image_topic", None):
+        args.image_topic = profile["image_topic"]
+    if not getattr(args, "camera_info_topic", None):
+        args.camera_info_topic = profile["camera_info_topic"]
+    if not getattr(args, "camera_qos", None):
+        args.camera_qos = profile["qos"]
+    if not getattr(args, "camera_name", None):
+        args.camera_name = profile["camera_name"]
+    return args
+
+
+def normalize_image_to_bgr(image: np.ndarray) -> np.ndarray:
+    if image is None:
+        raise ValueError("image is empty")
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        return arr.copy()
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    raise ValueError(f"unsupported image shape: {arr.shape}")
 
 
 def rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -458,6 +633,78 @@ def detect_chessboard(
                 return ordered, raw, "findChessboardCorners+cornerSubPix", area
 
     return None, None, "", 0.0
+
+
+def expand_image_inputs(image_args: Sequence[str]) -> List[Path]:
+    paths: List[Path] = []
+    for item in image_args:
+        expanded = os.path.expanduser(item)
+        matches = sorted(glob.glob(expanded))
+        if matches:
+            paths.extend(Path(match).resolve() for match in matches)
+            continue
+        path = Path(expanded).resolve()
+        if path.is_dir():
+            for pattern in ("*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tif", "*.tiff"):
+                paths.extend(sorted(path.glob(pattern)))
+        else:
+            paths.append(path)
+    unique: List[Path] = []
+    seen = set()
+    for path in paths:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
+def load_image_samples(args: argparse.Namespace, base_to_board: np.ndarray) -> List[Sample]:
+    image_inputs = list(getattr(args, "images", []) or [])
+    if not image_inputs:
+        return []
+    image_paths = expand_image_inputs(image_inputs)
+    samples: List[Sample] = []
+    for image_path in image_paths:
+        if not image_path.exists():
+            raise FileNotFoundError(f"image not found: {image_path}")
+        image = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+        if image is None:
+            raise RuntimeError(f"failed to read image: {image_path}")
+        samples.append(
+            Sample(
+                name=image_path.stem,
+                image_bgr=normalize_image_to_bgr(image),
+                base_to_board=base_to_board,
+                image_path=image_path,
+            )
+        )
+    if not samples:
+        raise RuntimeError("No images matched --images input")
+    return samples
+
+
+def get_ros_qos_profile(qos_name: str) -> Any:
+    try:
+        from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy, QoSProfile, QoSReliabilityPolicy
+        from rclpy.qos import qos_profile_sensor_data
+    except Exception as exc:
+        raise RuntimeError("ROS QoS setup requires rclpy") from exc
+
+    normalized = str(qos_name or "sensor_data").lower().replace("-", "_")
+    if normalized in ("sensor_data", "best_effort", "besteffort"):
+        return qos_profile_sensor_data
+    if normalized == "reliable":
+        return QoSProfile(
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            durability=QoSDurabilityPolicy.VOLATILE,
+        )
+    if normalized == "system_default":
+        return 10
+    raise ValueError("--camera-qos must be sensor_data, reliable, or system_default")
 
 
 def project_camera_points(points_camera: np.ndarray, intrinsics: Intrinsics) -> np.ndarray:
@@ -924,11 +1171,12 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
         import rclpy
         from cv_bridge import CvBridge
         from rclpy.node import Node
-        from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo
         from sensor_msgs.msg import Image as ROSImage
     except Exception as exc:
         raise RuntimeError("ROS mode requires rclpy, sensor_msgs, and cv_bridge") from exc
+
+    qos_profile = get_ros_qos_profile(args.camera_qos)
 
     class Collector(Node):
         def __init__(self) -> None:
@@ -937,10 +1185,12 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
             self.intrinsics = intrinsics
             self.samples: List[Sample] = []
             self.last_capture = 0.0
-            self.create_subscription(ROSImage, args.image_topic, self.image_callback, qos_profile_sensor_data)
+            self.create_subscription(ROSImage, args.image_topic, self.image_callback, qos_profile)
             if self.intrinsics is None:
-                self.create_subscription(CameraInfo, args.camera_info_topic, self.info_callback, qos_profile_sensor_data)
-            self.get_logger().info(f"image_topic={args.image_topic}")
+                self.create_subscription(CameraInfo, args.camera_info_topic, self.info_callback, qos_profile)
+            self.get_logger().info(
+                f"camera_profile={args.camera_profile} image_topic={args.image_topic} qos={args.camera_qos}"
+            )
             if self.intrinsics is None:
                 self.get_logger().info(f"camera_info_topic={args.camera_info_topic}")
 
@@ -996,6 +1246,62 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
         if not node.samples:
             raise RuntimeError("Timed out waiting for RGB frames")
         return node.samples, node.intrinsics
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def collect_ros_image_samples(args: argparse.Namespace, base_to_board: np.ndarray) -> List[Sample]:
+    try:
+        import rclpy
+        from cv_bridge import CvBridge
+        from rclpy.node import Node
+        from sensor_msgs.msg import Image as ROSImage
+    except Exception as exc:
+        raise RuntimeError("ROS image capture requires rclpy, sensor_msgs, and cv_bridge") from exc
+
+    qos_profile = get_ros_qos_profile(args.camera_qos)
+
+    class ImageCollector(Node):
+        def __init__(self) -> None:
+            super().__init__("pnp_chessboard_image_collector")
+            self.bridge = CvBridge()
+            self.samples: List[Sample] = []
+            self.last_capture = 0.0
+            self.create_subscription(ROSImage, args.image_topic, self.image_callback, qos_profile)
+            self.get_logger().info(
+                f"camera_profile={args.camera_profile} image_topic={args.image_topic} qos={args.camera_qos}"
+            )
+
+        def image_callback(self, msg: Any) -> None:
+            if len(self.samples) >= int(args.frames):
+                return
+            now = time.monotonic()
+            if now - self.last_capture < float(args.sample_period_sec):
+                return
+            image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+            sample_index = len(self.samples) + 1
+            self.samples.append(
+                Sample(
+                    name=f"ros_{sample_index:03d}",
+                    image_bgr=image,
+                    image_path=None,
+                    base_to_board=base_to_board,
+                )
+            )
+            self.last_capture = now
+            self.get_logger().info(f"captured frame {sample_index}/{int(args.frames)}")
+
+    rclpy.init(args=None)
+    node = ImageCollector()
+    deadline = time.monotonic() + float(args.wait_sec)
+    try:
+        while rclpy.ok() and time.monotonic() < deadline and len(node.samples) < int(args.frames):
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if not node.samples:
+            raise RuntimeError("Timed out waiting for RGB frames")
+        return node.samples
     finally:
         node.destroy_node()
         if rclpy.ok():
@@ -1160,6 +1466,303 @@ def write_debug_images(
             )
 
 
+def process_intrinsics_sample(
+    sample: Sample,
+    args: argparse.Namespace,
+) -> IntrinsicsViewResult:
+    result = IntrinsicsViewResult(
+        sample_name=sample.name,
+        accepted=False,
+        reason="not_processed",
+        image_path=sample.image_path,
+    )
+    corners, raw, detector_name, area = detect_chessboard(
+        sample.image_bgr,
+        args.cols,
+        args.rows,
+        args.detector,
+        args.corner_order,
+    )
+    result.raw_corners_uv = raw
+    result.corners_uv = corners
+    result.detector = detector_name
+    result.board_area_px = area
+    if corners is None:
+        result.reason = "chessboard_not_found"
+        return result
+    if area < float(args.min_board_area_px):
+        result.reason = f"board_area_too_small:{area:.1f}px2<threshold:{float(args.min_board_area_px):.1f}px2"
+        return result
+    result.accepted = True
+    result.reason = "ok"
+    return result
+
+
+def build_intrinsics_object_points(cols: int, rows: int, square_size_m: float) -> np.ndarray:
+    points = np.zeros((rows * cols, 3), dtype=np.float32)
+    grid = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2).astype(np.float32)
+    points[:, :2] = grid * float(square_size_m)
+    return points
+
+
+def calibrate_intrinsics_from_views(
+    results: Sequence[IntrinsicsViewResult],
+    samples_by_name: Dict[str, Sample],
+    args: argparse.Namespace,
+) -> Tuple[Intrinsics, float, List[IntrinsicsViewResult], Dict[str, Any]]:
+    accepted = [item for item in results if item.accepted and item.corners_uv is not None]
+    if len(accepted) < int(args.intrinsics_min_samples):
+        raise RuntimeError(f"Only {len(accepted)} accepted intrinsic views; need at least {int(args.intrinsics_min_samples)}")
+
+    image_shapes = {
+        (int(samples_by_name[item.sample_name].image_bgr.shape[1]), int(samples_by_name[item.sample_name].image_bgr.shape[0]))
+        for item in accepted
+        if item.sample_name in samples_by_name
+    }
+    if len(image_shapes) != 1:
+        raise RuntimeError(f"Intrinsic calibration needs one image size, got: {sorted(image_shapes)}")
+    image_size = next(iter(image_shapes))
+    object_template = build_intrinsics_object_points(args.cols, args.rows, args.square_size_m)
+
+    if args.distortion_model == "equidistant":
+        object_points = [object_template.reshape(1, -1, 3).astype(np.float64) for _ in accepted]
+        image_points = [item.corners_uv.reshape(1, -1, 2).astype(np.float64) for item in accepted]
+        camera_matrix = np.zeros((3, 3), dtype=np.float64)
+        dist_coeffs = np.zeros((4, 1), dtype=np.float64)
+        flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_CHECK_COND | cv2.fisheye.CALIB_FIX_SKEW
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6)
+        rms, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.fisheye.calibrate(
+            object_points,
+            image_points,
+            image_size,
+            camera_matrix,
+            dist_coeffs,
+            None,
+            None,
+            flags=flags,
+            criteria=criteria,
+        )
+        projection_model = "opencv_fisheye"
+    else:
+        object_points = [object_template.astype(np.float32) for _ in accepted]
+        image_points = [item.corners_uv.astype(np.float32) for item in accepted]
+        flags = 0
+        if args.distortion_model == "rational_polynomial":
+            flags |= cv2.CALIB_RATIONAL_MODEL
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6)
+        rms, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.calibrateCamera(
+            object_points,
+            image_points,
+            image_size,
+            None,
+            None,
+            flags=flags,
+            criteria=criteria,
+        )
+        projection_model = "opencv_pinhole"
+
+    dist_flat = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+    intrinsics = Intrinsics(
+        camera_matrix=np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3),
+        dist_coeffs=dist_flat,
+        image_width=int(image_size[0]),
+        image_height=int(image_size[1]),
+        source=f"calibrated:{args.camera_profile}:{args.distortion_model}",
+    )
+
+    per_view_errors: List[float] = []
+    object_points_3d = object_template.astype(np.float64)
+    for item, rvec, tvec in zip(accepted, rvecs, tvecs):
+        if args.distortion_model == "equidistant":
+            projected, _ = cv2.fisheye.projectPoints(
+                object_points_3d.reshape(1, -1, 3),
+                np.asarray(rvec, dtype=np.float64).reshape(3, 1),
+                np.asarray(tvec, dtype=np.float64).reshape(3, 1),
+                intrinsics.camera_matrix,
+                intrinsics.dist_coeffs.reshape(4, 1),
+            )
+            projected_uv = projected.reshape(-1, 2)
+        else:
+            projected, _ = cv2.projectPoints(
+                object_points_3d,
+                np.asarray(rvec, dtype=np.float64).reshape(3, 1),
+                np.asarray(tvec, dtype=np.float64).reshape(3, 1),
+                intrinsics.camera_matrix,
+                intrinsics.dist_coeffs,
+            )
+            projected_uv = projected.reshape(-1, 2)
+        observed = np.asarray(item.corners_uv, dtype=np.float64).reshape(-1, 2)
+        view_rms = float(np.sqrt(np.mean(np.sum((projected_uv - observed) ** 2, axis=1))))
+        item.reprojection_rms_px = view_rms
+        item.rvec = np.asarray(rvec, dtype=np.float64).reshape(3, 1)
+        item.tvec = np.asarray(tvec, dtype=np.float64).reshape(3, 1)
+        per_view_errors.append(view_rms)
+
+    stats = {
+        "projection_model": projection_model,
+        "opencv_rms_px": float(rms),
+        "median_view_rms_px": float(np.median(np.asarray(per_view_errors))),
+        "max_view_rms_px": float(np.max(np.asarray(per_view_errors))),
+        "min_view_rms_px": float(np.min(np.asarray(per_view_errors))),
+    }
+    return intrinsics, float(rms), accepted, stats
+
+
+def write_intrinsics_debug_images(results: Sequence[IntrinsicsViewResult], samples_by_name: Dict[str, Sample], args: argparse.Namespace) -> None:
+    if args.no_debug_images:
+        return
+    debug_dir = Path(args.debug_dir).expanduser().resolve()
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    for item in results:
+        sample = samples_by_name.get(item.sample_name)
+        if sample is None:
+            continue
+        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in item.sample_name)
+        title = f"{item.sample_name} {item.reason}"
+        if math.isfinite(float(item.reprojection_rms_px)):
+            title += f" rms={item.reprojection_rms_px:.3f}px"
+        draw_corner_debug(
+            sample.image_bgr,
+            item.corners_uv,
+            args.cols,
+            args.rows,
+            debug_dir / f"{safe_name}_corners.jpg",
+            title,
+        )
+
+
+def camera_info_yaml_matrix(rows: int, cols: int, data: Sequence[float]) -> Dict[str, Any]:
+    return {
+        "rows": int(rows),
+        "cols": int(cols),
+        "data": [float(v) for v in data],
+    }
+
+
+def build_intrinsics_yaml(
+    results: Sequence[IntrinsicsViewResult],
+    accepted: Sequence[IntrinsicsViewResult],
+    intrinsics: Intrinsics,
+    args: argparse.Namespace,
+    stats: Dict[str, Any],
+) -> Dict[str, Any]:
+    k = intrinsics.camera_matrix.reshape(9)
+    projection = np.zeros((3, 4), dtype=np.float64)
+    projection[:3, :3] = intrinsics.camera_matrix
+    per_view = []
+    accepted_ids = {id(item) for item in accepted}
+    for item in results:
+        per_view.append(
+            {
+                "name": item.sample_name,
+                "accepted": bool(id(item) in accepted_ids),
+                "initially_accepted": bool(item.accepted),
+                "reason": item.reason,
+                "detector": item.detector,
+                "board_area_px2": float(item.board_area_px),
+                "reprojection_rms_px": None
+                if not math.isfinite(float(item.reprojection_rms_px))
+                else float(item.reprojection_rms_px),
+                "image_path": str(item.image_path) if item.image_path else "",
+            }
+        )
+    return {
+        "created_unix_time": float(time.time()),
+        "created_iso8601": _now_iso(),
+        "method": "chessboard_camera_intrinsics",
+        "camera_profile": args.camera_profile,
+        "camera_name": args.camera_name,
+        "image_width": int(intrinsics.image_width or 0),
+        "image_height": int(intrinsics.image_height or 0),
+        "camera_matrix": camera_info_yaml_matrix(3, 3, k),
+        "distortion_model": args.distortion_model,
+        "distortion_coefficients": camera_info_yaml_matrix(1, int(intrinsics.dist_coeffs.size), intrinsics.dist_coeffs),
+        "rectification_matrix": camera_info_yaml_matrix(3, 3, np.eye(3, dtype=np.float64).reshape(9)),
+        "projection_matrix": camera_info_yaml_matrix(3, 4, projection.reshape(12)),
+        "K": [float(v) for v in k],
+        "D": [float(v) for v in intrinsics.dist_coeffs.reshape(-1)],
+        "R": [float(v) for v in np.eye(3, dtype=np.float64).reshape(9)],
+        "P": [float(v) for v in projection.reshape(12)],
+        "fx": float(intrinsics.camera_matrix[0, 0]),
+        "fy": float(intrinsics.camera_matrix[1, 1]),
+        "cx": float(intrinsics.camera_matrix[0, 2]),
+        "cy": float(intrinsics.camera_matrix[1, 2]),
+        "pattern": {
+            "inner_corners": [int(args.cols), int(args.rows)],
+            "square_size_m": float(args.square_size_m),
+            "corner_order": args.corner_order,
+        },
+        "input": {
+            "image_topic": args.image_topic,
+            "camera_info_topic": args.camera_info_topic,
+            "camera_qos": args.camera_qos,
+            "offline_images": [str(path) for path in expand_image_inputs(args.images)] if args.images else [],
+        },
+        "quality": {
+            "total_samples": int(len(results)),
+            "accepted_samples": int(len(accepted)),
+            **stats,
+        },
+        "per_view": per_view,
+    }
+
+
+def print_intrinsics_summary(output_yaml: Path, intrinsics: Intrinsics, accepted: Sequence[IntrinsicsViewResult], stats: Dict[str, Any]) -> None:
+    print("\n========== Intrinsics Calibration Summary ==========", flush=True)
+    print(f"samples: accepted={len(accepted)}", flush=True)
+    print(f"image_size: {intrinsics.image_width}x{intrinsics.image_height}", flush=True)
+    print(
+        "intrinsics: "
+        f"fx={intrinsics.camera_matrix[0,0]:.6f}, fy={intrinsics.camera_matrix[1,1]:.6f}, "
+        f"cx={intrinsics.camera_matrix[0,2]:.6f}, cy={intrinsics.camera_matrix[1,2]:.6f}",
+        flush=True,
+    )
+    print(f"dist_coeffs: {format_vec(intrinsics.dist_coeffs.reshape(-1), 9)}", flush=True)
+    print(
+        f"rms: opencv={float(stats['opencv_rms_px']):.6f}px "
+        f"median_view={float(stats['median_view_rms_px']):.6f}px "
+        f"max_view={float(stats['max_view_rms_px']):.6f}px",
+        flush=True,
+    )
+    print(f"wrote: {output_yaml}", flush=True)
+
+
+def run_intrinsics_calibration(args: argparse.Namespace) -> int:
+    samples = load_image_samples(args, np.eye(4, dtype=np.float64))
+    if not samples:
+        samples = collect_ros_image_samples(args, np.eye(4, dtype=np.float64))
+
+    print("[INFO] Intrinsics calibration input", flush=True)
+    print(f"  samples={len(samples)}", flush=True)
+    print(f"  camera_profile={args.camera_profile}", flush=True)
+    print(f"  image_topic={args.image_topic}, qos={args.camera_qos}", flush=True)
+    print(f"  board={args.cols}x{args.rows}, square={args.square_size_m:.6f} m", flush=True)
+    print(f"  distortion_model={args.distortion_model}", flush=True)
+
+    results: List[IntrinsicsViewResult] = []
+    for sample in samples:
+        item = process_intrinsics_sample(sample, args)
+        results.append(item)
+        status = "OK" if item.accepted else "REJECT"
+        print(
+            f"[{status}] {sample.name}: reason={item.reason}, detector={item.detector or '-'}, "
+            f"area={item.board_area_px:.1f}px2",
+            flush=True,
+        )
+
+    samples_by_name = {sample.name: sample for sample in samples}
+    intrinsics, _rms, accepted, stats = calibrate_intrinsics_from_views(results, samples_by_name, args)
+    write_intrinsics_debug_images(results, samples_by_name, args)
+
+    output_yaml = Path(args.output_yaml).expanduser().resolve()
+    output_yaml.parent.mkdir(parents=True, exist_ok=True)
+    result_yaml = build_intrinsics_yaml(results, accepted, intrinsics, args, stats)
+    with output_yaml.open("w", encoding="utf-8") as handle:
+        yaml.safe_dump(result_yaml, handle, allow_unicode=True, sort_keys=False)
+    print_intrinsics_summary(output_yaml, intrinsics, accepted, stats)
+    return 0
+
+
 def print_pose_summary(label: str, transform: np.ndarray) -> None:
     xyz = transform[:3, 3]
     rpy = matrix_to_rpy(transform[:3, :3])
@@ -1189,6 +1792,11 @@ def print_summary(
     print_pose_summary(f"{reference_frame} -> camera_link", reference_to_camera_link)
     print_pose_summary(f"{reference_frame} -> camera_optical", reference_to_camera_optical)
     if reference_frame == "base_link":
+        print("base_link camera result:", flush=True)
+        print(f"  camera_link_xyz_m: {format_vec(reference_to_camera_link[:3, 3])}", flush=True)
+        print(f"  camera_link_rpy_rad: {format_vec(matrix_to_rpy(reference_to_camera_link[:3, :3]), 9)}", flush=True)
+        print(f"  camera_optical_xyz_m: {format_vec(reference_to_camera_optical[:3, 3])}", flush=True)
+        print(f"  camera_optical_rpy_rad: {format_vec(matrix_to_rpy(reference_to_camera_optical[:3, :3]), 9)}", flush=True)
         print(f"URDF link origin: {format_urdf_origin(reference_to_camera_link)}", flush=True)
         print(f"URDF optical origin: {format_urdf_origin(reference_to_camera_optical)}", flush=True)
     else:
@@ -1230,32 +1838,15 @@ def run_self_test() -> int:
 
 
 def apply_fixed_defaults(args: argparse.Namespace) -> argparse.Namespace:
-    args.intrinsics_yaml = ""
-    args.fx = None
-    args.fy = None
-    args.cx = None
-    args.cy = None
-    args.dist = []
-    args.cols = FIXED_BOARD_COLS
-    args.rows = FIXED_BOARD_ROWS
-    args.square_size_m = FIXED_SQUARE_SIZE_M
-    args.corner_order = FIXED_CORNER_ORDER
-    args.detector = FIXED_DETECTOR
-    args.image_topic = FIXED_IMAGE_TOPIC
-    args.camera_info_topic = FIXED_CAMERA_INFO_TOPIC
-    args.frames = FIXED_FRAMES
-    args.sample_period_sec = FIXED_SAMPLE_PERIOD_SEC
-    args.wait_sec = FIXED_WAIT_SEC
-    args.min_board_area_px = FIXED_MIN_BOARD_AREA_PX
-    args.max_pnp_rms_px = FIXED_MAX_PNP_RMS_PX
-    args.camera_on_board_side = FIXED_CAMERA_ON_BOARD_SIDE
-    args.min_samples = FIXED_MIN_SAMPLES
-    args.pose_outlier_m = FIXED_POSE_OUTLIER_M
-    args.pose_outlier_deg = FIXED_POSE_OUTLIER_DEG
-    args.global_refine = FIXED_GLOBAL_REFINE
-    args.refine_loss = FIXED_REFINE_LOSS
-    args.loss_scale_px = FIXED_LOSS_SCALE_PX
-    args.max_refine_iterations = FIXED_MAX_REFINE_ITERATIONS
+    args = apply_camera_profile(args)
+    if args.output_yaml is None:
+        args.output_yaml = str(DEFAULT_INTRINSICS_OUTPUT if args.mode == "intrinsics" else DEFAULT_OUTPUT)
+    if args.debug_dir is None:
+        args.debug_dir = str(DEFAULT_INTRINSICS_DEBUG_DIR if args.mode == "intrinsics" else DEFAULT_DEBUG_DIR)
+    if args.dist is None:
+        args.dist = []
+    if args.images is None:
+        args.images = []
     return args
 
 
@@ -1267,6 +1858,86 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "chessboard -> camera. Provide a known base_link -> chessboard pose "
             "only when robot base_link -> camera extrinsics are required."
         )
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("extrinsics", "intrinsics"),
+        default="extrinsics",
+        help="Run chessboard PnP extrinsic calibration or camera intrinsic calibration.",
+    )
+    parser.add_argument(
+        "--camera-profile",
+        choices=sorted(CAMERA_PROFILES.keys()),
+        default="orbbec",
+        help=f"Known camera topic/QoS profile. Available: {profile_names_text()}",
+    )
+    parser.add_argument("--list-camera-profiles", action="store_true", help="Print built-in camera profiles and exit.")
+    parser.add_argument("--image-topic", default=None, help="ROS Image topic override.")
+    parser.add_argument("--camera-info-topic", default=None, help="ROS CameraInfo topic override.")
+    parser.add_argument(
+        "--camera-qos",
+        choices=("sensor_data", "reliable", "system_default"),
+        default=None,
+        help="ROS subscription QoS. HP60C usually needs reliable; most depth/RGB cameras use sensor_data.",
+    )
+    parser.add_argument("--camera-name", default=None, help="Camera name written to intrinsic YAML.")
+    parser.add_argument(
+        "--images",
+        nargs="*",
+        default=[],
+        help="Offline image files, directories, or shell globs. When set, ROS capture is not used.",
+    )
+    parser.add_argument("--intrinsics-yaml", default="", help="Camera intrinsic YAML used by extrinsics mode.")
+    parser.add_argument("--fx", type=float, default=None, help="Manual focal length fx for extrinsics mode.")
+    parser.add_argument("--fy", type=float, default=None, help="Manual focal length fy for extrinsics mode.")
+    parser.add_argument("--cx", type=float, default=None, help="Manual principal point cx for extrinsics mode.")
+    parser.add_argument("--cy", type=float, default=None, help="Manual principal point cy for extrinsics mode.")
+    parser.add_argument(
+        "--dist",
+        nargs="*",
+        type=float,
+        default=[],
+        help="Manual distortion coefficients for extrinsics mode.",
+    )
+    parser.add_argument("--cols", type=int, default=FIXED_BOARD_COLS, help="Chessboard inner-corner columns.")
+    parser.add_argument("--rows", type=int, default=FIXED_BOARD_ROWS, help="Chessboard inner-corner rows.")
+    parser.add_argument("--square-size-m", type=float, default=FIXED_SQUARE_SIZE_M, help="Chessboard square size in meters.")
+    parser.add_argument(
+        "--corner-order",
+        choices=("opencv", "rotate180", "flip_x", "flip_cols", "flip_y", "flip_rows"),
+        default=FIXED_CORNER_ORDER,
+        help="Mapping from OpenCV detected corner order to the script board frame.",
+    )
+    parser.add_argument("--detector", choices=("auto", "sb", "legacy"), default=FIXED_DETECTOR)
+    parser.add_argument("--frames", type=int, default=FIXED_FRAMES, help="Number of ROS frames to capture.")
+    parser.add_argument("--sample-period-sec", type=float, default=FIXED_SAMPLE_PERIOD_SEC)
+    parser.add_argument("--wait-sec", type=float, default=FIXED_WAIT_SEC)
+    parser.add_argument("--min-board-area-px", type=float, default=FIXED_MIN_BOARD_AREA_PX)
+    parser.add_argument("--max-pnp-rms-px", type=float, default=FIXED_MAX_PNP_RMS_PX)
+    parser.add_argument(
+        "--camera-on-board-side",
+        choices=("positive", "negative", "any"),
+        default=FIXED_CAMERA_ON_BOARD_SIDE,
+        help="Expected camera side relative to chessboard +z for planar PnP mirror-solution rejection.",
+    )
+    parser.add_argument("--min-samples", type=int, default=FIXED_MIN_SAMPLES, help="Minimum accepted samples for extrinsics mode.")
+    parser.add_argument("--pose-outlier-m", type=float, default=FIXED_POSE_OUTLIER_M)
+    parser.add_argument("--pose-outlier-deg", type=float, default=FIXED_POSE_OUTLIER_DEG)
+    parser.add_argument("--global-refine", choices=("auto", "on", "off"), default=FIXED_GLOBAL_REFINE)
+    parser.add_argument("--refine-loss", default=FIXED_REFINE_LOSS)
+    parser.add_argument("--loss-scale-px", type=float, default=FIXED_LOSS_SCALE_PX)
+    parser.add_argument("--max-refine-iterations", type=int, default=FIXED_MAX_REFINE_ITERATIONS)
+    parser.add_argument(
+        "--distortion-model",
+        choices=("plumb_bob", "rational_polynomial", "equidistant"),
+        default="plumb_bob",
+        help="Intrinsic calibration distortion model. equidistant uses OpenCV fisheye calibration.",
+    )
+    parser.add_argument(
+        "--intrinsics-min-samples",
+        type=int,
+        default=10,
+        help="Minimum accepted chessboard views for intrinsic calibration.",
     )
     parser.add_argument(
         "--base-to-board-xyz",
@@ -1288,35 +1959,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--use-default-base-board-pose",
         action="store_true",
-        help="Use the historical robot ground pose base_link -> board xyz=[1.20, 0.0, -0.02], rpy=[0,0,0].",
+        help="Use the current 41 robot board pose base_link -> board xyz=[0.66, 0.0, 0.69], rpy=[0,0,0].",
     )
-    parser.add_argument("--output-yaml", default=str(DEFAULT_OUTPUT))
-    parser.add_argument("--debug-dir", default=str(DEFAULT_DEBUG_DIR))
+    parser.add_argument("--output-yaml", default=None)
+    parser.add_argument("--debug-dir", default=None)
     parser.add_argument("--no-debug-images", action="store_true")
     parser.add_argument("--self-test", action="store_true", help="Run a synthetic transform-direction self-test and exit.")
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    args = apply_fixed_defaults(args)
-
-    if args.self_test:
-        return run_self_test()
-
+def run_extrinsics_calibration(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     intrinsics = intrinsics_from_args(args)
+    if args.images and intrinsics is None:
+        raise RuntimeError("Offline extrinsics mode needs --intrinsics-yaml or --fx/--fy/--cx/--cy")
     board_points = build_board_points(args.cols, args.rows, args.square_size_m)
 
     try:
         reference_to_board, reference_to_board_source, reference_frame = resolve_reference_to_board(args)
     except ValueError as exc:
         parser.error(str(exc))
-    samples, intrinsics = collect_ros_samples(args, intrinsics, reference_to_board)
+
+    samples = load_image_samples(args, reference_to_board)
+    if samples:
+        assert intrinsics is not None
+    else:
+        samples, intrinsics = collect_ros_samples(args, intrinsics, reference_to_board)
 
     assert intrinsics is not None
     print("[INFO] Calibration input", flush=True)
     print(f"  samples={len(samples)}", flush=True)
+    print(f"  camera_profile={args.camera_profile}", flush=True)
+    print(f"  image_topic={args.image_topic}, camera_info_topic={args.camera_info_topic}, qos={args.camera_qos}", flush=True)
     print(f"  board={args.cols}x{args.rows}, square={args.square_size_m:.6f} m", flush=True)
     print(f"  corner_order={args.corner_order}, detector={args.detector}", flush=True)
     print(f"  camera_on_board_side={args.camera_on_board_side}", flush=True)
@@ -1377,6 +2050,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     write_debug_images(results, samples_by_name, board_points, refined_pose, intrinsics, args)
     print_summary(output_yaml, results, inliers, refined_pose, reference_frame)
     return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        args = apply_fixed_defaults(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.self_test:
+        return run_self_test()
+    if args.mode == "intrinsics":
+        return run_intrinsics_calibration(args)
+    return run_extrinsics_calibration(args, parser)
 
 
 if __name__ == "__main__":

@@ -1,15 +1,9 @@
-# AprilTag TF 外参粗标定复现脚本
+# AprilTag TF 相机外参标定脚本
 
 脚本位置：
 
 ```bash
 /home/wheeltec/tools/apriltag_tf_camera_extrinsic_calib.py
-```
-
-控制机侧 SSH 包装脚本：
-
-```bash
-/home/richard/tmp/apriltag_tf_camera_extrinsic_calib/run_remote_apriltag_tf_camera_extrinsic_calib.sh
 ```
 
 本地维护源：
@@ -18,209 +12,116 @@
 /home/richard/tmp/apriltag_tf_camera_extrinsic_calib/apriltag_tf_camera_extrinsic_calib.py
 ```
 
-目标：
+共享数据目录：
 
-- 固定采集 `camera_color_optical_frame -> tag36h11:0`
-- 固定使用 `36h11`、标签 `id=0`
-- 固定假设标签竖直贴在前方玻璃/墙面
-- 固定从多帧 `/tf` 求平均
-- 最后直接打印：
+```bash
+本机: /home/richard/data/share
+41 端: /home/wheeltec/data
+```
+
+两端目录通过 NFS 共享，同步标定数据时优先写入共享目录，不需要再用 scp。
+
+## 功能
+
+- 从 `/tf` 采集 `camera_color_optical_frame -> tag36h11:0` 多帧样本并求平均。
+- 自动尝试启动 `image_proc/rectify_node` 和 `apriltag_ros/apriltag_node`。
+- 根据已知 `base_link -> tag` 位姿求解：
   - `base_link -> camera_color_optical_frame`
   - `base_link -> camera_link`
-  - 相机在 `base_link` 下的位置
-
-## 现场默认值
-
-脚本内部默认使用当前这台机器人 `192.168.2.41` 的现场参数：
-
-- `base_frame`: `base_link`
-- `camera_link`: `camera_link`
-- `camera_color_frame`: `camera_color_frame`
-- `camera_color_optical_frame`: `camera_color_optical_frame`
-- 标签 TF：`camera_color_optical_frame -> tag36h11:0`
-- 标签中心粗测：`[0.95, -0.01, 0.31] m`
-- AprilTag 参数文件：
-  `/home/wheeltec/dpsk_ros2/src/apriltag_ros/cfg/tags_36h11.yaml`
-- 对照棋盘标定文件：
-  `/home/wheeltec/tools/output/chessboard_extrinsic_result.yaml`
-
-默认会自动尝试启动：
-
-- `image_proc/rectify_node`
-- `apriltag_ros/apriltag_node`
-
-不会自动启动 Gemini 相机。相机必须先在机器人上运行。
-
-Python 主脚本是在机器人本机执行的，本身不处理机器人 IP。
-如果你是在控制机上操作多台机器人，使用上面的 SSH 包装脚本，并只改 `ROBOT_HOST` 或 `--robot-host`。
+- 终端直接打印相机在 `base_link` 下的 `xyz`、`rpy`、四元数和静态 TF 命令。
+- 可传棋盘外参 YAML 做对照，输出平移/旋转误差、阈值告警和 tag 位姿反推诊断。
 
 ## 运行环境
 
-先切到机器人现场已经验证过的 ROS 环境：
+在 41 机器人上执行前先 source ROS 环境：
 
 ```bash
+source /opt/ros/humble/setup.bash
+source /home/wheeltec/dpsk_ros2/install/setup.bash
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export ROS_DOMAIN_ID=8
 export ROS_LOCALHOST_ONLY=0
 unset CYCLONEDDS_URI
-source /opt/ros/humble/setup.bash
-source /home/wheeltec/dpsk_ros2/install/setup.bash
 ```
 
-## 控制机侧按 IP 复现
+相机需要先运行；脚本不会自动启动 Gemini/Astra 相机节点。
 
-如果你是在控制机上通过 SSH 操作，推荐直接运行：
+## 基本命令
 
-```bash
-/home/richard/tmp/apriltag_tf_camera_extrinsic_calib/run_remote_apriltag_tf_camera_extrinsic_calib.sh \
-  --robot-host wheeltec@192.168.2.41
-```
-
-或者：
-
-```bash
-ROBOT_HOST=wheeltec@192.168.2.41 \
-/home/richard/tmp/apriltag_tf_camera_extrinsic_calib/run_remote_apriltag_tf_camera_extrinsic_calib.sh
-```
-
-如果是另一台机器人，只需要把 `wheeltec@192.168.2.41` 改成对应机器人 IP，例如：
-
-```bash
-/home/richard/tmp/apriltag_tf_camera_extrinsic_calib/run_remote_apriltag_tf_camera_extrinsic_calib.sh \
-  --robot-host wheeltec@192.168.2.45
-```
-
-如果另一台机器人的 ROS 域不同，也一起改掉：
-
-```bash
-/home/richard/tmp/apriltag_tf_camera_extrinsic_calib/run_remote_apriltag_tf_camera_extrinsic_calib.sh \
-  --robot-host wheeltec@192.168.2.45 \
-  --ros-domain-id 0
-```
-
-如果要把参数继续透传给远端 Python 脚本，在 wrapper 参数后面加 `--`：
-
-```bash
-/home/richard/tmp/apriltag_tf_camera_extrinsic_calib/run_remote_apriltag_tf_camera_extrinsic_calib.sh \
-  --robot-host wheeltec@192.168.2.41 \
-  -- \
-  --no-start-rectify \
-  --no-start-apriltag
-```
-
-## 启动相机
-
-如果 `ros2 launch astra_camera ...` 报 `Package 'astra_camera' not found`，再额外 source 机器人上真实存在的相机工作区，例如：
-
-```bash
-source /home/wheeltec/orbbec_ws/install/setup.bash
-```
-
-或：
-
-```bash
-source /home/wheeltec/ascam_ros2_ws/install/setup.bash
-```
-
-然后启动相机：
-
-```bash
-ros2 launch astra_camera gemini.launch.xml \
-  enable_color:=true \
-  enable_depth:=true \
-  depth_registration:=true
-```
-
-## 一键运行
-
-直接运行默认参数：
-
-```bash
-python3 /home/wheeltec/tools/apriltag_tf_camera_extrinsic_calib.py
-```
-
-脚本会：
-
-1. 检查是否已经有 `rectify_node` / `apriltag_node`
-2. 如果没有，就自动拉起
-3. 采 40 帧 `camera_color_optical_frame -> tag36h11:0`
-4. 计算平均值和抖动
-5. 在“标签竖直贴墙”的候选姿态里，选出和现有棋盘外参最接近的一组
-6. 打印 `camera_link` 和 `camera_color_optical_frame` 在 `base_link` 下的位置
-7. 把完整结果写到：
-
-```bash
-/home/wheeltec/tools/output/apriltag_tf_camera_extrinsic_result.json
-```
-
-## 常用覆盖参数
-
-如果标签中心粗测值变了，只改这一项：
+当前 41 机器人 tag0 粗测中心运行方式：
 
 ```bash
 python3 /home/wheeltec/tools/apriltag_tf_camera_extrinsic_calib.py \
-  --tag-center-in-base 0.95 -0.01 0.31
+--tag-child-frame tag36h11:0 \
+--tag-center-in-base 0.73 -0.02 0.31 \
+--sample-count 60 \
+--timeout-sec 10 \
+--compare-calibration-yaml /home/wheeltec/data/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609/chessboard_extrinsic_result.yaml \
+--output-path /home/wheeltec/data/apriltag_tf_camera_extrinsic_calib/run_name/apriltag_tf_camera_extrinsic_result.json
 ```
 
-如果你已经手工启动了 `rectify_node` 和 `apriltag_node`：
+如果已精确测量 tag 在 `base_link` 下的姿态，必须显式传入：
 
 ```bash
 python3 /home/wheeltec/tools/apriltag_tf_camera_extrinsic_calib.py \
-  --no-start-rectify \
-  --no-start-apriltag
+--tag-child-frame tag36h11:0 \
+--tag-center-in-base X Y Z \
+--tag-rpy-in-base ROLL PITCH YAW \
+--compare-calibration-yaml /home/wheeltec/data/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609/chessboard_extrinsic_result.yaml \
+--output-path /home/wheeltec/data/apriltag_tf_camera_extrinsic_calib/run_name/apriltag_tf_camera_extrinsic_result.json
 ```
 
-如果要保留脚本自动拉起的两个节点，不在退出时关闭：
+## 关键参数
 
-```bash
-python3 /home/wheeltec/tools/apriltag_tf_camera_extrinsic_calib.py \
-  --keep-started-processes
-```
-
-如果标签中心或 frame 名改了，可以继续覆盖：
-
-```bash
-python3 /home/wheeltec/tools/apriltag_tf_camera_extrinsic_calib.py \
-  --base-frame base_link \
-  --camera-link-frame camera_link \
-  --camera-color-frame camera_color_frame \
-  --camera-optical-frame camera_color_optical_frame \
-  --tag-parent-frame camera_color_optical_frame \
-  --tag-child-frame tag36h11:0
-```
+- `--tag-center-in-base X Y Z`：tag 中心在 `base_link` 下的位置，单位米。
+- `--tag-rpy-in-base R P Y`：`base_link -> tag` 的实际 RPY，单位弧度；传入后不再枚举理想竖直姿态。
+- `--tag-x-in-base` / `--tag-y-in-base`：只适合标签严格竖直、且只知道 tag 坐标轴方向的场景。
+- `--link-optical-source standard`：默认值，使用标准 ROS `camera_link -> optical` 零平移旋转，和棋盘 PnP 脚本输出一致。
+- `--link-optical-source tf`：使用相机驱动 TF 中的 `camera_link -> camera_color_frame -> camera_color_optical_frame`，包含驱动偏移；只用于复核旧结果。
+- `--max-compare-translation-error-m`：对照棋盘外参时的平移告警阈值，默认 `0.05`。
+- `--max-compare-rotation-error-deg`：对照棋盘外参时的旋转告警阈值，默认 `2.0`。
+- `--fail-on-large-compare-error`：超过阈值时返回退出码 `3`。
 
 ## 输出怎么看
 
-脚本最后会直接打印：
-
-- `camera_color_optical_frame in base_link`
-- `camera_link in base_link`
-- `camera position in base_link`
-
-如果你只关心“相机安装位置”，看：
+终端摘要会打印：
 
 ```text
-camera_link xyz = [...]
+camera_color_optical_frame in base_link translation=[...] rpy=[...] quat=[...]
+camera_link in base_link translation=[...] rpy=[...] quat=[...]
+compare vs existing calibration optical_trans_err=... optical_rot_err=... link_trans_err=... link_rot_err=...
+camera_link xyz = [...] m
+camera_link rpy = [...] rad
+camera_color_optical_frame xyz = [...] m
+camera_color_optical_frame rpy = [...] rad
 ```
 
-## 对照验证
+JSON 中的关键字段：
 
-脚本会默认读取：
+- `estimated_camera_optical_in_base`
+- `estimated_camera_link_in_base`
+- `compare_vs_existing_calibration`
+- `diagnostics.tag_pose_inferred_from_compare_calibration`
+- `diagnostics.tag_center_delta_norm_m`
+- `diagnostics.tag_orientation_error_vs_inferred_deg`
 
-```bash
-/home/wheeltec/tools/output/chessboard_extrinsic_result.yaml
-```
+如果出现 `WARNING: AprilTag result differs from compare calibration beyond thresholds`，不要把这次 AprilTag 结果写入业务外参配置；先检查 tag 中心、tag 姿态、标签尺寸、frame 名和相机是否移动。
 
-并输出 AprilTag 结果和棋盘正式结果的差异：
+## 2026-06-09 修正结论
 
-- 平移误差 `translation_error_m`
-- 旋转误差 `rotation_error_deg`
+这次排查到两个问题：
 
-当前这条链路的定位是：
+- 旧脚本只枚举理想竖直标签姿态，不能表达现场标签实际约 `4 deg` 的倾斜。
+- 旧脚本输出 `camera_link` 时默认使用相机驱动 TF 偏移，而棋盘脚本的 `camera_link` 使用标准 ROS link-to-optical 零平移定义，两边定义不一致。
 
-- AprilTag 结果用于快速复现和粗验证
-- 棋盘结果仍然是当前正式标定参考
-- 如果换机器人，至少要重新确认：机器人 IP、`ROS_DOMAIN_ID`、标签中心粗测值、相机相关 frame 名和 AprilTag 参数文件路径
+修正后：
+
+- 默认 `--link-optical-source standard`，与棋盘脚本一致。
+- 新增 `--tag-rpy-in-base`，可以使用实测 tag 姿态。
+- 粗测中心 `(0.73,-0.02,0.31)` 仍与棋盘结果差约 `18 cm / 4 deg`，诊断反推 tag 中心约为 `(0.932,0.045,0.360)`，说明主要问题是 tag 位姿输入不准，不是 TF 抖动。
+- 使用反推 tag 中心和 RPY 回放时，与棋盘外参差约 `1.7 mm / 0.067 deg`，说明修正后的变换链路是自洽的。
+
+正式高精度外参仍以棋盘标定结果为准。AprilTag 方案要作为正式外参，必须先精确测量 `base_link -> tag` 的中心和 RPY，或把 tag 固定在已知坐标系的刚性工装上。
 
 ## 自检
 
