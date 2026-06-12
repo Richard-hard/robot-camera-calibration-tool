@@ -1,150 +1,177 @@
-# ROS2 Camera Extrinsic Calibration
+# ROS2 Camera Extrinsic Calibration Tools
 
-A ROS2-based camera extrinsic calibration toolkit for robotic perception systems.
+ROS2 camera extrinsic calibration tools for robot vision and grasping.
 
-This project provides multiple camera extrinsic calibration methods for robot perception and manipulation tasks.
+This repository currently maintains three practical calibration paths:
 
-## Features
+- Chessboard PnP camera extrinsic calibration
+- AprilTag TF camera extrinsic calibration
+- Left/right hand-eye calibration
 
-* Support multiple calibration methods
+The tools are designed around explicit frame directions and saved YAML/JSON
+results, so calibration data can be reviewed, replayed, and compared before it
+is copied into a robot runtime package.
 
-  * PnP-based calibration
-  * AprilTag-based calibration
-* Generate camera extrinsic parameters
-
-  * translation (x, y, z)
-  * rotation (roll, pitch, yaw)
-* Export ROS2 TF transforms
-* Save calibration results as YAML
-* Compatible with custom robot URDF models
-* Easy integration with robotic grasping systems
-
----
-
-# Calibration Methods
-
-## 1. PnP Calibration
-
-Perspective-n-Point (PnP) calibration estimates camera pose from known 3D object points and corresponding 2D image points.
-
-### Workflow
-
-1. Detect calibration board corners
-2. Match 2D image points with 3D world coordinates
-3. Solve camera pose using OpenCV `solvePnP`
-4. Convert result to ROS2 TF transform
-
-### Advantages
-
-* High accuracy
-* Flexible calibration board design
-* Suitable for controlled environments
-
-### Applications
-
-* Fixed camera calibration
-* Robot workspace alignment
-* Eye-to-hand calibration
-
----
-
-## 2. AprilTag Calibration
-
-AprilTag-based calibration estimates camera extrinsic parameters using fiducial markers.
-
-### Workflow
-
-1. Detect AprilTag markers
-2. Estimate tag pose
-3. Compute camera-to-world transform
-4. Publish ROS2 TF tree
-
-### Advantages
-
-* Fast deployment
-* Robust detection
-* Real-time pose estimation
-* Suitable for dynamic environments
-
-### Applications
-
-* Mobile robots
-* Multi-camera systems
-* Rapid deployment scenarios
-* Real-time localization
-
----
-
-# Output Example
-
-Calibration results:
-
-```yaml
-translation:
-  x: 0.125
-  y: -0.032
-  z: 0.842
-
-rotation:
-  roll: 0.012
-  pitch: -1.571
-  yaw: 3.140
-```
-
-Generated TF:
+## Tool Layout
 
 ```text
-world -> camera_link
+camera_extrinsic_calib_tools/
+  chessboard_pnp_extrinsic_calib/
+    pnp_chessboard_extrinsic_calib.py
+    capture_chessboard_images.py
+    scan_chessboard_extrinsic_candidates.py
+    validate_chessboard_extrinsic.py
+  apriltag_tf_camera_extrinsic_calib/
+    apriltag_tf_camera_extrinsic_calib.py
+  handeye_calib/
+    handeye_calib.py
 ```
 
----
+## Chessboard PnP
 
-# System Architecture
+Use this when a chessboard pose in the robot reference frame is known, or when
+you need a high-quality camera pose relative to a free chessboard frame.
+
+Main script:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py
+```
+
+Typical 41 robot known-board run:
+
+```bash
+python3 /home/wheeltec/tools/pnp_chessboard_extrinsic_calib.py \
+--use-default-base-board-pose \
+--output-yaml /home/wheeltec/data/chessboard_pnp_extrinsic_calib/run_name/chessboard_extrinsic_result.yaml
+```
+
+Useful companion tools:
+
+- `capture_chessboard_images.py`: save reusable image sets from ROS RGB topics.
+- `scan_chessboard_extrinsic_candidates.py`: scan corner order and board pose candidates.
+- `validate_chessboard_extrinsic.py`: validate reprojection, repeatability, and outliers.
+
+## AprilTag TF
+
+Use this for quick camera extrinsic checks when an AprilTag pose in
+`base_link` is accurately known.
+
+Main script:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/apriltag_tf_camera_extrinsic_calib/apriltag_tf_camera_extrinsic_calib.py \
+--tag-child-frame tag36h11:0 \
+--tag-center-in-base X Y Z \
+--tag-rpy-in-base ROLL PITCH YAW \
+--output-path /home/wheeltec/data/apriltag_tf_camera_extrinsic_calib/run_name/apriltag_tf_camera_extrinsic_result.json
+```
+
+AprilTag results are only as accurate as the measured `base_link -> tag` pose.
+If the tag center or RPY is rough, treat the result as a diagnostic check rather
+than a formal camera extrinsic.
+
+## Left/Right Hand-Eye
+
+Use this when the camera is related to a robot hand/gripper, or when a fixed
+camera observes a calibration board mounted on the left or right hand.
+
+Main script:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/handeye_calib/handeye_calib.py
+```
+
+Supported modes:
+
+- `eye-in-hand`: camera mounted on the hand; result is `gripper_frame -> camera_frame`.
+- `eye-to-hand`: fixed camera observing a board on the hand; result is `base_frame -> camera_frame`.
+
+Left hand `eye-to-hand` capture:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/handeye_calib/handeye_calib.py capture \
+--arm left \
+--mode eye-to-hand \
+--base-frame base_link \
+--gripper-frame left_link3 \
+--camera-frame camera_color_optical_frame \
+--samples 18 \
+--frames-per-pose 5 \
+--tf-time-mode image_stamp \
+--output-dataset /home/wheeltec/data/handeye_calib/left_eye_to_hand_001/samples.yaml \
+--debug-images
+```
+
+Left hand solve:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/handeye_calib/handeye_calib.py solve \
+--arm left \
+--mode eye-to-hand \
+--base-frame base_link \
+--gripper-frame left_link3 \
+--camera-frame camera_color_optical_frame \
+--input-dataset /home/wheeltec/data/handeye_calib/left_eye_to_hand_001/samples.yaml \
+--output-yaml /home/wheeltec/data/handeye_calib/left_eye_to_hand_001/result.yaml \
+--leave-one-out
+```
+
+Right hand uses the same commands with:
+
+```bash
+--arm right --gripper-frame right_link3
+```
+
+If a runtime URDF uses the older right-tip frame name, explicitly pass:
+
+```bash
+--gripper-frame rght_link3
+```
+
+Left and right datasets must not be mixed. Use separate output directories for
+each arm and each mode.
+
+## Accuracy Notes
+
+- Prefer 15 to 25 distinct robot poses for hand-eye calibration.
+- Use non-parallel wrist/hand rotations; small translations alone are not enough.
+- Keep the calibration board stable and fully visible for each sample.
+- For 2mm-level hand-eye work, keep the default `--tf-time-mode image_stamp`,
+  collect multiple frames per pose, and let the capture jitter gates reject
+  unstable camera PnP or robot TF samples.
+- The hand-eye solver defaults to a `0.002m` translation quality target,
+  `0.25deg` rotation target, 3 rounds of outlier rejection, and 100 bootstrap
+  stability iterations. Treat `status: WARN` as a failed acceptance check until
+  the underlying warning is understood.
+- Check PnP RMS, motion diversity, residuals, rejected samples, leave-one-out
+  stability, and `quality.bootstrap` before accepting a result.
+- Do not overwrite runtime camera extrinsics until the result has been reviewed.
+
+## Environment
+
+Typical 41 robot ROS environment:
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/wheeltec/dpsk_ros2/install/setup.bash
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_DOMAIN_ID=8
+export ROS_LOCALHOST_ONLY=0
+unset CYCLONEDDS_URI
+```
+
+Shared calibration data path:
 
 ```text
-Camera Image
-      │
-      ▼
-Calibration Method
-(PnP / AprilTag)
-      │
-      ▼
-Extrinsic Solver
-      │
-      ▼
-xyz + rpy
-      │
-      ▼
-ROS2 TF Publisher
+local: /home/richard/data/share
+robot: /home/wheeltec/data
 ```
 
----
+## Self-Tests
 
-# Environment
-
-* Ubuntu 22.04
-* ROS2 Humble
-* OpenCV
-* AprilTag
-* Python / C++
-
----
-
-# Applications
-
-* Robot grasping
-* Vision-guided manipulation
-* Camera-to-robot alignment
-* Multi-sensor fusion
-* Simulation-to-real deployment
-
----
-
-# Future Work
-
-* ArUco marker support
-* GUI calibration tool
-* Automatic optimization
-* Multi-camera calibration
-* Gazebo integration
-* RViz visualization tools
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/handeye_calib/handeye_calib.py self-test
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py --self-test
+python3 /home/richard/tools/camera_extrinsic_calib_tools/apriltag_tf_camera_extrinsic_calib/apriltag_tf_camera_extrinsic_calib.py --self-test
+```
