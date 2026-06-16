@@ -2,11 +2,12 @@
 
 ROS2 camera extrinsic calibration tools for robot vision and grasping.
 
-This repository currently maintains three practical calibration paths:
+This repository currently maintains four practical calibration paths:
 
 - Chessboard PnP camera extrinsic calibration
 - AprilTag TF camera extrinsic calibration
 - Left/right hand-eye calibration
+- Arm joint hardware zero calibration
 
 The tools are designed around explicit frame directions and saved YAML/JSON
 results, so calibration data can be reviewed, replayed, and compared before it
@@ -25,6 +26,10 @@ camera_extrinsic_calib_tools/
     apriltag_tf_camera_extrinsic_calib.py
   handeye_calib/
     handeye_calib.py
+  arm_zero_calib/
+    calibrate_collect_samples.py
+    calibrate_solve_arm_zero.py
+    arm_zero_kinematics.py
 ```
 
 ## Chessboard PnP
@@ -132,6 +137,58 @@ If a runtime URDF uses the older right-tip frame name, explicitly pass:
 Left and right datasets must not be mixed. Use separate output directories for
 each arm and each mode.
 
+## Arm Joint Hardware Zero
+
+Use this when hardware arm angles and URDF angles have a systematic joint zero
+offset. The solver fits:
+
+```text
+urdf = sign * (hardware_angle - hardware_zero_rad)
+```
+
+The scripts are offline helpers. They print commands and read/write CSV/YAML;
+they do not publish ROS topics automatically.
+
+Generate left-arm sample commands and a CSV template:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/calibrate_collect_samples.py --side left --dry-run
+python3 /home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/calibrate_collect_samples.py --side left
+```
+
+Default CSV:
+
+```text
+/home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/output/arm_zero_samples_left.csv
+```
+
+Manually review and run each printed `ros2 topic pub --once` command. After the
+arm is stable, measure the same physical tool reference point in `base_link` and
+fill `measured_x/y/z` in meters.
+
+Solve:
+
+```bash
+python3 /home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/calibrate_solve_arm_zero.py --side left --dry-run
+python3 /home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/calibrate_solve_arm_zero.py --side left
+```
+
+Default output:
+
+```text
+/home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/output/arm_zero_calibration.yaml
+```
+
+If the URDF is not in a common DPSK path, pass it explicitly:
+
+```bash
+--urdf /path/to/dpsk_robot_girl_urdf.urdf
+```
+
+Do not copy the result into runtime config until residuals are reviewed. If the
+post-calibration RMS is still above about `0.03m`, recheck the measured point,
+`base_link` axes, sample coverage, URDF, reference links, and hardware signs.
+
 ## Accuracy Notes
 
 - Prefer 15 to 25 distinct robot poses for hand-eye calibration.
@@ -156,7 +213,7 @@ Typical 41 robot ROS environment:
 source /opt/ros/humble/setup.bash
 source /home/wheeltec/dpsk_ros2/install/setup.bash
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-export ROS_DOMAIN_ID=8
+export ROS_DOMAIN_ID=41
 export ROS_LOCALHOST_ONLY=0
 unset CYCLONEDDS_URI
 ```
@@ -174,4 +231,5 @@ robot: /home/wheeltec/data
 python3 /home/richard/tools/camera_extrinsic_calib_tools/handeye_calib/handeye_calib.py self-test
 python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py --self-test
 python3 /home/richard/tools/camera_extrinsic_calib_tools/apriltag_tf_camera_extrinsic_calib/apriltag_tf_camera_extrinsic_calib.py --self-test
+python3 /home/richard/tools/camera_extrinsic_calib_tools/arm_zero_calib/calibrate_collect_samples.py --side left --dry-run
 ```
