@@ -3,15 +3,15 @@
 脚本位置：
 
 ```bash
-/home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py
+/home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py
 ```
 
 辅助脚本：
 
 ```bash
-/home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py
-/home/richard/tmp/chessboard_pnp_extrinsic_calib/scan_chessboard_extrinsic_candidates.py
-/home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py
+/home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py
+/home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/scan_chessboard_extrinsic_candidates.py
+/home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py
 ```
 
 ## 核心结论
@@ -33,12 +33,14 @@ T_base_camera = T_base_board * inverse(T_camera_board)
 
 图像和固定棋盘尺寸只能求出 `T_camera_board`，不能凭空求出 `T_base_board`。
 
+棋盘检测会先在原图上查找，失败后自动尝试 `2x/4x` 放大图，并把角点坐标缩回原图坐标系。远距离棋盘在全幅图里很小时，不需要手工裁剪图片。
+
 ## 相机适配
 
 脚本支持相机 profile，用于设置默认 RGB topic、CameraInfo topic 和 QoS：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py --list-camera-profiles
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py --list-camera-profiles
 ```
 
 当前内置：
@@ -61,7 +63,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 采集内参图片集：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py \
 --camera-profile orbbec \
 --frames 30 \
 --output-dir ./output/captures/intrinsics_001 \
@@ -71,7 +73,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_imag
 采集外参图片集：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py \
 --camera-profile orbbec \
 --frames 20 \
 --output-dir ./output/captures/extrinsics_001 \
@@ -81,7 +83,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_imag
 采集独立验证图片集：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py \
 --camera-profile orbbec \
 --frames 10 \
 --output-dir ./output/captures/validation_001 \
@@ -99,6 +101,16 @@ HP60C：
 ```bash
 --save-rejected
 ```
+
+为了提高外参精度，脚本默认要求棋盘覆盖率 `--min-board-area-ratio 0.01`。建议现场正式标定时让棋盘尽量占图像 `2%` 以上、避免贴边、等待画面稳定后再采。可按现场画质继续收紧这些过滤参数：
+
+```bash
+--min-board-area-ratio 0.02 \
+--min-corner-margin-px 12 \
+--min-sharpness-laplacian 80
+```
+
+脚本会在 `manifest.yaml` 和标定/验证 YAML 中记录 `board_area_ratio`、`min_corner_margin_px`、`sharpness_laplacian_var` 和 `quality_score`，用于回看哪几张图拖低精度。
 
 ## 运行环境
 
@@ -119,7 +131,7 @@ source /home/wheeltec/dpsk_ros2/install/setup.bash
 推荐用同一块 `9x6`、`25mm` 棋盘，多角度采集 15 到 30 张以上。默认从 ROS RGB topic 采集：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
 --mode intrinsics \
 --camera-profile orbbec \
 --frames 30 \
@@ -129,7 +141,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 HP60C 使用 reliable QoS 的内置 profile：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
 --mode intrinsics \
 --camera-profile hp60c \
 --frames 30 \
@@ -139,7 +151,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 如果已经有图片目录，可以离线标定，不需要 ROS：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
 --mode intrinsics \
 --images "./output/captures/intrinsics_001/images/*.png" \
 --output-yaml ./output/camera_intrinsics.yaml
@@ -168,7 +180,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 默认外参模式不需要输入棋盘在 `base_link` 下的位置：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py
 ```
 
 输出 YAML 中主要看：
@@ -188,7 +200,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 如果棋盘在机器人 `base_link` 下的位置和姿态已知，传入：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
 --base-to-board-xyz X Y Z \
 --base-to-board-rpy R P Y
 ```
@@ -201,56 +213,68 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 - `estimated_camera_optical_in_base`
 - `estimated_camera_link_in_base`
 
-如果要沿用当前 41 机器人默认摆位：
+不要把 `--use-default-base-board-pose` 当正式标定入口。棋盘水平摆放、相机又有较大俯仰角时，`base_link -> chessboard` 的几厘米量测误差会直接变成 `base_link -> camera` 的几厘米误差；低重投影 RMS 不能证明 `base_link` 外参正确。该选项现在只作为历史粗略诊断入口，必须同时传 `--allow-rough-default-base-board-pose` 才允许运行。
+
+推荐用实测棋盘内角点求 `base_link -> chessboard`。先在 debug 图中确认角点编号，然后量测至少 3 个不共线内角点在 `base_link` 下的坐标，传给：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
---use-default-base-board-pose
+python3 /home/wheeltec/tools/pnp_chessboard_extrinsic_calib.py \
+--camera-profile down_orbbec \
+--base-board-corner 0 X0 Y0 Z0 \
+--base-board-corner 8 X8 Y8 Z8 \
+--base-board-corner 45 X45 Y45 Z45 \
+--base-board-corner 53 X53 Y53 Z53 \
+--output-yaml /home/wheeltec/tools/output/chessboard_extrinsic_result.yaml \
+--debug-dir /home/wheeltec/tools/output/debug
 ```
 
-当前默认值：
+`INDEX` 是脚本 debug 图里的棋盘内角点编号，`X/Y/Z` 单位是米。脚本会用这些角点做刚体最小二乘配准，并在 YAML 的 `reference_to_board_measurement` 里写入 `rms_m/max_m` 残差；残差不应明显超过现场量测精度。
+
+旧粗略默认值只保留为诊断入口：
 
 ```text
 base_link -> chessboard xyz=[0.66, 0.0, 0.69], rpy=[0, 0, 0]
 ```
 
-41 机器人当前棋盘中心位姿为 `base_link -> chessboard xyz=[0.66, 0.0, 0.69]`，推荐把数据直接写到 NFS 共享目录：
+如果只是排查程序链路，可以显式允许粗略默认值：
 
 ```bash
 python3 /home/wheeltec/tools/pnp_chessboard_extrinsic_calib.py \
---camera-profile orbbec \
---base-to-board-xyz 0.66 0.0 0.69 \
---base-to-board-rpy 0.0 0.0 0.0 \
---output-yaml /home/wheeltec/data/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609/chessboard_extrinsic_result.yaml \
---debug-dir /home/wheeltec/data/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609/debug
+--camera-profile down_orbbec \
+--use-default-base-board-pose \
+--allow-rough-default-base-board-pose \
+--output-yaml /home/wheeltec/tools/output/chessboard_extrinsic_result_debug_default.yaml
 ```
 
-本机对应共享目录：
+41 机器人当前下视相机话题为 `/down_camera/color/image_raw` 和 `/down_camera/color/camera_info`，脚本默认 `--camera-profile down_orbbec` 会直接使用这两个话题。
 
-```text
-/home/richard/data/share/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609
-```
-
-2026-06-09 41 端当前实测参数：
+2026-06-21 已撤回的补偿式历史测试记录：
 
 - `corner_order=rotate180`
 - `camera_on_board_side=positive`
-- `base_to_board_xyz=[0.66, 0.0, 0.69]`
+- `base_to_board_xyz` 不再建议使用硬编码默认值；正式标定优先用 `--base-board-corner` 或 `--base-board-corners-yaml`
 - `base_to_board_rpy=[0.0, 0.0, 0.0]`
-- 输出：`/home/wheeltec/data/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609/chessboard_extrinsic_result.yaml`
+- 输出：`/home/wheeltec/tools/output/chessboard_extrinsic_result_x010.yaml`
 
 结果：
 
-- `estimated_camera_optical_in_base.xyz_m=[0.085923529, -0.005290384, 1.123857777]`
-- `estimated_camera_optical_in_base.rpy_rad=[-2.324316035, 0.103744380, -1.490005089]`
-- `estimated_camera_link_in_base.xyz_m=[0.085923529, -0.005290384, 1.123857777]`
-- `estimated_camera_link_in_base.rpy_rad=[0.141809157, 0.748487260, 0.177644943]`
-- `quality.median_final_rms_px=0.220830456`
-- 位姿最大离散约 `0.77 mm`
+- `estimated_camera_optical_in_base.xyz_m=[0.099049503, -0.019367371, 1.091787285]`
+- `estimated_camera_optical_in_base.rpy_rad=[-2.320673119, 0.180190382, -1.461806046]`
+- `estimated_camera_link_in_base.xyz_m=[0.099049503, -0.019367371, 1.091787285]`
+- `estimated_camera_link_in_base.rpy_rad=[0.243979081, 0.734901463, 0.274382095]`
+- `quality.median_final_rms_px=0.2608`
 
-严格验证报告只有棋盘面积比例失败：当前棋盘在图像中约 `2.07%`，低于默认 `4%` 面积阈值。复投影和位姿一致性很好；放宽面积阈值到 `2%` 后几何验收 PASS。重复两批图片标定对比：最大平移差约 `0.20 mm`，最大旋转差约 `0.020 deg`。
+这组结果来自按“相机 X 约 10cm”反推棋盘中心的旧测试，只能用于追溯，不作为正式外参。
 
-历史 41 地面棋盘摆位是 `base_link -> chessboard xyz=[1.20, 0.0, -0.03]`。该结果只作为历史记录，不再作为当前默认值。
+旧 `base_to_board_xyz=[0.66,0,0.69]` 是 2026-06-09 历史粗略值；在 2026-06-21 当前水平棋盘和下视相机安装下会输出相机 X 约 `0.052m`，与实物不符，因此只能作为链路诊断，不作为正式标定结果。
+
+2026-06-21 在 41 端测试地面棋盘摆位 `base_link -> chessboard xyz=[1.20, 0.0, -0.03]`，远距离棋盘通过 `findChessboardCornersSB@2x` 检出，但棋盘覆盖率只有约 `0.00384`。旧脚本曾写入 `/home/wheeltec/tools/output/chessboard_extrinsic_result_board_120_0_m003_test.yaml`，后续复核发现该结果与物理相机位置不一致，已判定为无效测试结果，只保留用于追溯：
+
+- `samples=20, pnp_ok=20, pose_inliers=20`
+- `quality.median_final_rms_px=0.1064`
+- `estimated_camera_link_in_base.xyz_m=[-0.105897882, 0.027179648, 1.167412985]`
+- `estimated_camera_link_in_base.rpy_rad=[0.187167348, 0.855734839, 0.191431682]`
+- 新版默认质量门槛会拒绝该摆位当前图像：`board_area_ratio_too_small:0.00384<threshold:0.01000`
 
 如果角点顺序或棋盘姿态不确定，先跑候选扫描：
 
@@ -262,8 +286,8 @@ python3 /home/wheeltec/tools/scan_chessboard_extrinsic_candidates.py \
 --cx 328.540283203125 \
 --cy 242.74362182617188 \
 --dist 0 0 0 0 0 \
---base-to-board-xyz 0.66 0.0 0.69 \
---output-yaml /home/wheeltec/data/chessboard_pnp_extrinsic_calib/board_center_066_0_069_20260609/candidate_scan.yaml
+--base-to-board-xyz X Y Z \
+--output-yaml /home/wheeltec/data/chessboard_pnp_extrinsic_calib/current/candidate_scan.yaml
 ```
 
 ## 离线外参复算
@@ -271,14 +295,17 @@ python3 /home/wheeltec/tools/scan_chessboard_extrinsic_candidates.py \
 离线外参必须提供内参来源：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py \
 --mode extrinsics \
 --images "./output/captures/extrinsics_001/images/*.png" \
 --intrinsics-yaml ./output/camera_intrinsics.yaml \
+--max-final-rms-px 1.0 \
 --output-yaml ./output/chessboard_extrinsic_result.yaml
 ```
 
 也可以直接传 `--fx --fy --cx --cy --dist`。
+
+外参模式会先按单帧 PnP RMS 与姿态离散度过滤，再用所有内点做全局重投影优化；优化时对棋盘覆盖率较高的样本给予温和权重。默认还会按 `--max-final-rms-px 1.5` 做一次最终复投影 RMS 离群剔除并二次优化；如果现场样本很少或只想复现旧行为，可传 `--max-final-rms-px 0` 关闭。
 
 ## 结果检查
 
@@ -288,14 +315,16 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 2. 外参模式的 `output/debug/*_projection.jpg` 中绿色投影点是否贴合红色检测点。
 3. 内参模式的 `quality.opencv_rms_px` 和 `per_view.*.reprojection_rms_px` 是否过大。
 4. 外参模式的 `quality.median_final_rms_px` 是否低于现场可接受阈值。
-5. 如果使用 `base_link` 外参，确认 `--base-to-board-xyz/--base-to-board-rpy` 是否量准。
+5. 看 `per_sample.*.pose_filter_reason`，确认是否有 `pose_spread_outlier` 或 `final_rms_outlier`。
+6. 看 `quality.board_area_ratio`、`quality.corner_margin_px` 和 `quality.sharpness_laplacian_var`，确认样本不是过小、贴边或模糊。
+7. 如果使用 `base_link` 外参，确认 `--base-to-board-xyz/--base-to-board-rpy` 是否量准。
 
 ## 外参稳定性与准确性验证
 
 独立验证脚本：
 
 ```bash
-/home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py
+/home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py
 ```
 
 ### 固定棋盘验证
@@ -307,11 +336,12 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsi
 - 留一法稳定性。
 - Bootstrap 重采样稳定性。
 - 棋盘在图像中的面积覆盖率。
+- 图像边缘余量、清晰度和质量分布。
 
 命令：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py single \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py single \
 --extrinsics-yaml ./output/chessboard_extrinsic_result.yaml \
 --images "./output/captures/validation_001/images/*.png" \
 --output-yaml ./output/extrinsic_validation_report.yaml \
@@ -343,7 +373,7 @@ board_poses:
 命令：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py single \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py single \
 --extrinsics-yaml ./output/chessboard_extrinsic_result.yaml \
 --images "/path/to/validation_images/*.png" \
 --board-poses-yaml ./board_poses.yaml \
@@ -355,7 +385,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_ext
 建议至少独立采集并标定 3 次，比较多次输出是否一致：
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py compare \
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py compare \
 --extrinsics-yaml \
 ./output/run1/chessboard_extrinsic_result.yaml \
 ./output/run2/chessboard_extrinsic_result.yaml \
@@ -375,7 +405,7 @@ python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_ext
 ## 自检
 
 ```bash
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py --help
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py --self-test
-python3 /home/richard/tmp/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py --self-test
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/capture_chessboard_images.py --help
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/pnp_chessboard_extrinsic_calib.py --self-test
+python3 /home/richard/tools/camera_extrinsic_calib_tools/chessboard_pnp_extrinsic_calib/validate_chessboard_extrinsic.py --self-test
 ```

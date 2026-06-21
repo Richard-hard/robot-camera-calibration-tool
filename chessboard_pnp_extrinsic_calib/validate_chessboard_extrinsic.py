@@ -32,6 +32,7 @@ from pnp_chessboard_extrinsic_calib import (
     Intrinsics,
     board_to_camera_z_m,
     build_board_points,
+    chessboard_quality_metrics,
     detect_chessboard,
     draw_corner_debug,
     draw_projection_debug,
@@ -313,17 +314,25 @@ def validate_single(args: argparse.Namespace) -> int:
     coverage_ratios: List[float] = []
     center_u_values: List[float] = []
     center_v_values: List[float] = []
+    margin_values: List[float] = []
+    sharpness_values: List[float] = []
+    quality_score_values: List[float] = []
 
     for name, path, image in images:
         image_reference_to_board, image_board_pose_key = board_pose_for_image(name, path, reference_to_board, board_poses)
         corners, raw, detector_name, area = detect_chessboard(image, args.cols, args.rows, args.detector, args.corner_order)
+        metrics = chessboard_quality_metrics(image, corners, area)
         node: Dict[str, Any] = {
             "name": name,
             "image_path": str(path),
             "accepted": False,
             "reason": "not_processed",
             "detector": detector_name,
-            "board_area_px2": float(area),
+            "board_area_px2": float(metrics["board_area_px2"]),
+            "board_area_ratio": float(metrics["board_area_ratio"]),
+            "min_corner_margin_px": float(metrics["min_corner_margin_px"]),
+            "sharpness_laplacian_var": float(metrics["sharpness_laplacian_var"]),
+            "quality_score": float(metrics["quality_score"]),
             "board_pose_key": image_board_pose_key,
         }
         if corners is None:
@@ -332,8 +341,8 @@ def validate_single(args: argparse.Namespace) -> int:
             if args.debug_images:
                 draw_corner_debug(image, None, args.cols, args.rows, debug_dir / f"{safe_name(name)}_corners.jpg", node["reason"])
             continue
-        if area < float(args.min_board_area_px):
-            node["reason"] = f"board_area_too_small:{area:.1f}px2"
+        if metrics["board_area_px2"] < float(args.min_board_area_px):
+            node["reason"] = f"board_area_too_small:{metrics['board_area_px2']:.1f}px2"
             samples.append(node)
             if args.debug_images:
                 draw_corner_debug(image, corners, args.cols, args.rows, debug_dir / f"{safe_name(name)}_corners.jpg", node["reason"])
@@ -375,6 +384,9 @@ def validate_single(args: argparse.Namespace) -> int:
         coverage_ratios.append(coverage["board_area_ratio"])
         center_u_values.append(coverage["center_u_norm"])
         center_v_values.append(coverage["center_v_norm"])
+        margin_values.append(float(metrics["min_corner_margin_px"]))
+        sharpness_values.append(float(metrics["sharpness_laplacian_var"]))
+        quality_score_values.append(float(metrics["quality_score"]))
         reprojection_rms_values.append(reprojection_rms)
         node.update(coverage)
         node["reprojection_rms_px"] = reprojection_rms
@@ -470,6 +482,11 @@ def validate_single(args: argparse.Namespace) -> int:
             "board_area_ratio": stats_node(coverage_ratios),
             "center_u_norm": stats_node(center_u_values),
             "center_v_norm": stats_node(center_v_values),
+        },
+        "image_quality": {
+            "corner_margin_px": stats_node(margin_values),
+            "sharpness_laplacian_var": stats_node(sharpness_values),
+            "quality_score": stats_node(quality_score_values),
         },
         "pose_consistency": pose_stats,
     }

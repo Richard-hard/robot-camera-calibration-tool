@@ -46,13 +46,17 @@ FIXED_BOARD_ROWS = 6
 FIXED_SQUARE_SIZE_M = 0.025
 FIXED_CORNER_ORDER = "rotate180"
 FIXED_DETECTOR = "auto"
-FIXED_IMAGE_TOPIC = "/camera/color/image_raw"
-FIXED_CAMERA_INFO_TOPIC = "/camera/color/camera_info"
+FIXED_IMAGE_TOPIC = "/down_camera/color/image_raw"
+FIXED_CAMERA_INFO_TOPIC = "/down_camera/color/camera_info"
 FIXED_FRAMES = 20
 FIXED_SAMPLE_PERIOD_SEC = 0.25
 FIXED_WAIT_SEC = 30.0
 FIXED_MIN_BOARD_AREA_PX = 1000.0
+FIXED_MIN_BOARD_AREA_RATIO = 0.01
+FIXED_MIN_CORNER_MARGIN_PX = 0.0
+FIXED_MIN_SHARPNESS_LAPLACIAN = 0.0
 FIXED_MAX_PNP_RMS_PX = 1.5
+FIXED_MAX_FINAL_RMS_PX = 1.5
 FIXED_CAMERA_ON_BOARD_SIDE = "positive"
 FIXED_MIN_SAMPLES = 1
 FIXED_POSE_OUTLIER_M = 0.05
@@ -61,11 +65,20 @@ FIXED_GLOBAL_REFINE = "auto"
 FIXED_REFINE_LOSS = "soft_l1"
 FIXED_LOSS_SCALE_PX = 1.0
 FIXED_MAX_REFINE_ITERATIONS = 100
-DEFAULT_BOARD_CENTER_XYZ = np.array([0.66, 0.0, 0.69], dtype=np.float64)
-DEFAULT_BOARD_SOURCE = "fixed_robot41_board_center_20260609"
+FIXED_REFINE_AREA_WEIGHT_MIN = 0.35
+FIXED_REFINE_AREA_WEIGHT_MAX = 2.50
+ROUGH_DEFAULT_BOARD_CENTER_XYZ = np.array([0.66, 0.0, 0.69], dtype=np.float64)
+ROUGH_DEFAULT_BOARD_SOURCE = "rough_legacy_robot41_board_center_20260609"
 FREE_BOARD_SOURCE = "free_board_reference_identity"
 
 CAMERA_PROFILES: Dict[str, Dict[str, str]] = {
+    "down_orbbec": {
+        "image_topic": "/down_camera/color/image_raw",
+        "camera_info_topic": "/down_camera/color/camera_info",
+        "qos": "sensor_data",
+        "camera_name": "down_orbbec_color",
+        "description": "Current 41 robot down-looking Orbbec color camera",
+    },
     "orbbec": {
         "image_topic": "/camera/color/image_raw",
         "camera_info_topic": "/camera/color/camera_info",
@@ -200,9 +213,14 @@ class PnpResult:
     raw_corners_uv: Optional[np.ndarray] = None
     detector: str = ""
     board_area_px: float = 0.0
+    board_area_ratio: float = 0.0
+    min_corner_margin_px: float = 0.0
+    sharpness_laplacian_var: float = 0.0
+    quality_score: float = 0.0
     pnp_method: str = ""
     pnp_rms_px: float = float("nan")
     final_rms_px: float = float("nan")
+    pose_filter_reason: str = "not_evaluated"
     board_to_camera_z_m: float = float("nan")
     base_to_board: Optional[np.ndarray] = None
     camera_to_board: Optional[np.ndarray] = None
@@ -219,6 +237,10 @@ class IntrinsicsViewResult:
     raw_corners_uv: Optional[np.ndarray] = None
     detector: str = ""
     board_area_px: float = 0.0
+    board_area_ratio: float = 0.0
+    min_corner_margin_px: float = 0.0
+    sharpness_laplacian_var: float = 0.0
+    quality_score: float = 0.0
     reprojection_rms_px: float = float("nan")
     rvec: Optional[np.ndarray] = None
     tvec: Optional[np.ndarray] = None
@@ -261,7 +283,7 @@ def apply_camera_profile(args: argparse.Namespace) -> argparse.Namespace:
             )
         raise SystemExit(0)
 
-    profile_name = str(getattr(args, "camera_profile", "orbbec") or "orbbec").lower()
+    profile_name = str(getattr(args, "camera_profile", "down_orbbec") or "down_orbbec").lower()
     if profile_name not in CAMERA_PROFILES:
         raise ValueError(f"Unsupported camera profile '{profile_name}'. Available: {profile_names_text()}")
     profile = CAMERA_PROFILES[profile_name]
@@ -471,24 +493,128 @@ def has_nonzero_values(values: Optional[Sequence[float]], tol: float = 1e-12) ->
     return any(abs(float(value)) > tol for value in values)
 
 
-def resolve_reference_to_board(args: argparse.Namespace) -> Tuple[np.ndarray, str, str]:
+def estimate_transform_from_correspondences(source_points: np.ndarray, target_points: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
+    source = np.asarray(source_points, dtype=np.float64).reshape(-1, 3)
+    target = np.asarray(target_points, dtype=np.float64).reshape(-1, 3)
+    if source.shape != target.shape:
+        raise ValueError("source and target point arrays must have the same shape")
+    if source.shape[0] < 3:
+        raise ValueError("at least 3 measured board corners are required")
+
+    source_center = np.mean(source, axis=0)
+    target_center = np.mean(target, axis=0)
+    source_centered = source - source_center.reshape(1, 3)
+    target_centered = target - target_center.reshape(1, 3)
+    if np.linalg.matrix_rank(source_centered) < 2:
+        raise ValueError("measured board corner indices must not be collinear")
+
+    covariance = source_centered.T @ target_centered
+    u, _singular_values, vt = np.linalg.svd(covariance)
+    rotation = vt.T @ u.T
+    if float(np.linalg.det(rotation)) < 0.0:
+        vt[-1, :] *= -1.0
+        rotation = vt.T @ u.T
+    translation = target_center - rotation @ source_center
+    transform = make_transform(rotation, translation)
+
+    fitted = transform_points(transform, source)
+    residuals = np.linalg.norm(fitted - target, axis=1)
+    stats = {
+        "count": int(source.shape[0]),
+        "rms_m": float(np.sqrt(np.mean(residuals * residuals))),
+        "max_m": float(np.max(residuals)),
+        "median_m": float(np.median(residuals)),
+        "residuals_m": [float(value) for value in residuals],
+        "measured_points_base": [[float(v) for v in row] for row in target],
+        "board_points": [[float(v) for v in row] for row in source],
+    }
+    return transform, stats
+
+
+def load_base_board_corners_yaml(path_text: str) -> List[Tuple[int, np.ndarray]]:
+    path = Path(path_text).expanduser().resolve()
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    root = data.get("base_board_corners", data.get("board_corners", data))
+    if not isinstance(root, list):
+        raise ValueError("--base-board-corners-yaml must contain a base_board_corners list")
+    corners: List[Tuple[int, np.ndarray]] = []
+    for item in root:
+        if not isinstance(item, dict):
+            raise ValueError("each base_board_corners item must be a mapping")
+        if "index" not in item or "xyz_m" not in item:
+            raise ValueError("each base_board_corners item must contain index and xyz_m")
+        index = int(item["index"])
+        xyz = np.asarray(_as_float_list(item["xyz_m"], 3, f"base_board_corners[{index}].xyz_m"), dtype=np.float64)
+        corners.append((index, xyz))
+    return corners
+
+
+def base_board_corners_from_args(args: argparse.Namespace, board_points: np.ndarray) -> List[Tuple[int, np.ndarray]]:
+    corners: List[Tuple[int, np.ndarray]] = []
+    if getattr(args, "base_board_corners_yaml", ""):
+        corners.extend(load_base_board_corners_yaml(args.base_board_corners_yaml))
+    for values in list(getattr(args, "base_board_corner", []) or []):
+        parsed = _as_float_list(values, 4, "--base-board-corner")
+        corners.append((int(parsed[0]), np.asarray(parsed[1:4], dtype=np.float64)))
+
+    seen = set()
+    for index, _xyz in corners:
+        if index in seen:
+            raise ValueError(f"duplicate --base-board-corner index: {index}")
+        if index < 0 or index >= int(board_points.shape[0]):
+            raise ValueError(f"--base-board-corner index {index} is outside 0..{int(board_points.shape[0]) - 1}")
+        seen.add(index)
+    return corners
+
+
+def resolve_reference_to_board(args: argparse.Namespace, board_points: np.ndarray) -> Tuple[np.ndarray, str, str]:
     manual_xyz_supplied = args.base_to_board_xyz is not None
     manual_rpy_nonzero = has_nonzero_values(args.base_to_board_rpy)
+    measured_corners = base_board_corners_from_args(args, board_points)
     if bool(args.use_default_base_board_pose) and manual_xyz_supplied:
         raise ValueError("--use-default-base-board-pose cannot be combined with --base-to-board-xyz")
     if bool(args.use_default_base_board_pose) and manual_rpy_nonzero:
         raise ValueError("--use-default-base-board-pose cannot be combined with --base-to-board-rpy")
+    if bool(args.use_default_base_board_pose) and measured_corners:
+        raise ValueError("--use-default-base-board-pose cannot be combined with measured base board corners")
+    if manual_xyz_supplied and measured_corners:
+        raise ValueError("--base-to-board-xyz cannot be combined with measured base board corners")
     if manual_rpy_nonzero and not manual_xyz_supplied:
         raise ValueError("--base-to-board-rpy requires --base-to-board-xyz")
 
     if bool(args.use_default_base_board_pose):
-        return make_transform(np.eye(3, dtype=np.float64), DEFAULT_BOARD_CENTER_XYZ), DEFAULT_BOARD_SOURCE, "base_link"
+        if not bool(getattr(args, "allow_rough_default_base_board_pose", False)):
+            raise ValueError(
+                "--use-default-base-board-pose is a rough legacy shortcut and is disabled for formal calibration. "
+                "Measure --base-to-board-xyz/--base-to-board-rpy or pass at least 3 --base-board-corner entries. "
+                "Use --allow-rough-default-base-board-pose only for diagnostics."
+            )
+        args.reference_to_board_measurement = {
+            "method": "rough_legacy_default",
+            "warning": "rough default board pose; not accepted for formal calibration",
+        }
+        return make_transform(np.eye(3, dtype=np.float64), ROUGH_DEFAULT_BOARD_CENTER_XYZ), ROUGH_DEFAULT_BOARD_SOURCE, "base_link"
+
+    if measured_corners:
+        source = np.asarray([board_points[index] for index, _xyz in measured_corners], dtype=np.float64)
+        target = np.asarray([xyz for _index, xyz in measured_corners], dtype=np.float64)
+        transform, stats = estimate_transform_from_correspondences(source, target)
+        stats["method"] = "measured_base_board_inner_corners"
+        stats["corner_indices"] = [int(index) for index, _xyz in measured_corners]
+        args.reference_to_board_measurement = stats
+        return transform, "measured_base_board_inner_corners", "base_link"
 
     if manual_xyz_supplied:
         xyz = _as_float_list(args.base_to_board_xyz, 3, "--base-to-board-xyz")
         rpy = _as_float_list(args.base_to_board_rpy, 3, "--base-to-board-rpy")
+        args.reference_to_board_measurement = {
+            "method": "manual_xyz_rpy",
+            "warning": "manual board center/rpy; accuracy is limited by physical measurement",
+        }
         return make_transform(rpy_to_matrix(rpy[0], rpy[1], rpy[2]), xyz), "manual_base_to_board_pose", "base_link"
 
+    args.reference_to_board_measurement = {"method": "free_board_identity"}
     return np.eye(4, dtype=np.float64), FREE_BOARD_SOURCE, "chessboard"
 
 
@@ -600,39 +726,126 @@ def detect_chessboard(
     else:
         methods = [detector]
 
-    for method in methods:
-        if method == "sb":
-            if not hasattr(cv2, "findChessboardCornersSB"):
-                continue
-            flags = 0
-            for name in ("CALIB_CB_NORMALIZE_IMAGE", "CALIB_CB_EXHAUSTIVE", "CALIB_CB_ACCURACY"):
-                if hasattr(cv2, name):
-                    flags |= int(getattr(cv2, name))
-            ok, corners = cv2.findChessboardCornersSB(gray, pattern_size, flags=flags)
-            if ok and corners is not None and len(corners) == cols * rows:
-                raw = corners.reshape(-1, 2).astype(np.float64)
-                ordered = reorder_corners(raw, cols, rows, corner_order)
-                area = float(cv2.contourArea(cv2.convexHull(ordered.astype(np.float32))))
-                return ordered, raw, "findChessboardCornersSB", area
+    for scale in (1.0, 2.0, 4.0):
+        if scale == 1.0:
+            gray_scaled = gray
+        else:
+            gray_scaled = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
-        if method == "legacy":
-            flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
-            if hasattr(cv2, "CALIB_CB_FILTER_QUADS"):
-                flags |= int(cv2.CALIB_CB_FILTER_QUADS)
-            ok, corners = cv2.findChessboardCorners(gray, pattern_size, flags=flags)
-            if ok and corners is not None and len(corners) == cols * rows:
-                criteria = (
-                    cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
-                    80,
-                    1e-4,
-                )
-                refined = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
-                raw = refined.reshape(-1, 2).astype(np.float64)
-                ordered = reorder_corners(raw, cols, rows, corner_order)
-                area = float(cv2.contourArea(cv2.convexHull(ordered.astype(np.float32))))
-                return ordered, raw, "findChessboardCorners+cornerSubPix", area
+        for method in methods:
+            if method == "sb":
+                if not hasattr(cv2, "findChessboardCornersSB"):
+                    continue
+                flags = 0
+                for name in ("CALIB_CB_NORMALIZE_IMAGE", "CALIB_CB_EXHAUSTIVE", "CALIB_CB_ACCURACY"):
+                    if hasattr(cv2, name):
+                        flags |= int(getattr(cv2, name))
+                ok, corners = cv2.findChessboardCornersSB(gray_scaled, pattern_size, flags=flags)
+                if ok and corners is not None and len(corners) == cols * rows:
+                    raw = corners.reshape(-1, 2).astype(np.float64) / float(scale)
+                    ordered = reorder_corners(raw, cols, rows, corner_order)
+                    area = float(cv2.contourArea(cv2.convexHull(ordered.astype(np.float32))))
+                    detector_label = "findChessboardCornersSB" if scale == 1.0 else f"findChessboardCornersSB@{scale:.0f}x"
+                    return ordered, raw, detector_label, area
+
+            if method == "legacy":
+                flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+                if hasattr(cv2, "CALIB_CB_FILTER_QUADS"):
+                    flags |= int(cv2.CALIB_CB_FILTER_QUADS)
+                ok, corners = cv2.findChessboardCorners(gray_scaled, pattern_size, flags=flags)
+                if ok and corners is not None and len(corners) == cols * rows:
+                    criteria = (
+                        cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+                        80,
+                        1e-4,
+                    )
+                    refined = cv2.cornerSubPix(gray_scaled, corners, (11, 11), (-1, -1), criteria)
+                    raw = refined.reshape(-1, 2).astype(np.float64) / float(scale)
+                    ordered = reorder_corners(raw, cols, rows, corner_order)
+                    area = float(cv2.contourArea(cv2.convexHull(ordered.astype(np.float32))))
+                    detector_label = (
+                        "findChessboardCorners+cornerSubPix"
+                        if scale == 1.0
+                        else f"findChessboardCorners+cornerSubPix@{scale:.0f}x"
+                    )
+                    return ordered, raw, detector_label, area
 
     return None, None, "", 0.0
+
+
+def chessboard_quality_metrics(
+    image_bgr: np.ndarray,
+    corners_uv: Optional[np.ndarray],
+    board_area_px: Optional[float] = None,
+) -> Dict[str, float]:
+    height, width = image_bgr.shape[:2]
+    if corners_uv is None:
+        return {
+            "board_area_px2": 0.0,
+            "board_area_ratio": 0.0,
+            "min_corner_margin_px": 0.0,
+            "sharpness_laplacian_var": 0.0,
+            "quality_score": 0.0,
+        }
+
+    corners = np.asarray(corners_uv, dtype=np.float64).reshape(-1, 2)
+    area = float(board_area_px) if board_area_px is not None else float(cv2.contourArea(cv2.convexHull(corners.astype(np.float32))))
+    image_area = max(float(width * height), 1.0)
+    x_values = corners[:, 0]
+    y_values = corners[:, 1]
+    min_margin = float(
+        min(
+            np.min(x_values),
+            np.min(y_values),
+            max(float(width - 1), 0.0) - np.max(x_values),
+            max(float(height - 1), 0.0) - np.max(y_values),
+        )
+    )
+
+    x0 = max(0, int(math.floor(float(np.min(x_values)))) - 8)
+    y0 = max(0, int(math.floor(float(np.min(y_values)))) - 8)
+    x1 = min(width, int(math.ceil(float(np.max(x_values)))) + 9)
+    y1 = min(height, int(math.ceil(float(np.max(y_values)))) + 9)
+    patch = image_bgr[y0:y1, x0:x1]
+    if patch.size:
+        gray_patch = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(gray_patch, cv2.CV_64F).var())
+    else:
+        sharpness = 0.0
+
+    area_ratio = float(area / image_area)
+    margin_score = max(min_margin, 0.0) / max(float(min(width, height)), 1.0)
+    sharpness_score = min(max(sharpness, 0.0), 1000.0) / 1000.0
+    quality_score = float(area_ratio * (1.0 + margin_score) * (1.0 + sharpness_score))
+    return {
+        "board_area_px2": area,
+        "board_area_ratio": area_ratio,
+        "min_corner_margin_px": min_margin,
+        "sharpness_laplacian_var": sharpness,
+        "quality_score": quality_score,
+    }
+
+
+def assign_chessboard_quality(target: Any, image_bgr: np.ndarray, corners_uv: Optional[np.ndarray], area: float) -> None:
+    metrics = chessboard_quality_metrics(image_bgr, corners_uv, area)
+    target.board_area_px = float(metrics["board_area_px2"])
+    target.board_area_ratio = float(metrics["board_area_ratio"])
+    target.min_corner_margin_px = float(metrics["min_corner_margin_px"])
+    target.sharpness_laplacian_var = float(metrics["sharpness_laplacian_var"])
+    target.quality_score = float(metrics["quality_score"])
+
+
+def quality_rejection_reason(target: Any, args: argparse.Namespace) -> Optional[str]:
+    min_area_ratio = float(getattr(args, "min_board_area_ratio", 0.0) or 0.0)
+    min_margin = float(getattr(args, "min_corner_margin_px", 0.0) or 0.0)
+    min_sharpness = float(getattr(args, "min_sharpness_laplacian", 0.0) or 0.0)
+    if min_area_ratio > 0.0 and float(target.board_area_ratio) < min_area_ratio:
+        return f"board_area_ratio_too_small:{target.board_area_ratio:.6f}<threshold:{min_area_ratio:.6f}"
+    if min_margin > 0.0 and float(target.min_corner_margin_px) < min_margin:
+        return f"corner_margin_too_small:{target.min_corner_margin_px:.2f}px<threshold:{min_margin:.2f}px"
+    if min_sharpness > 0.0 and float(target.sharpness_laplacian_var) < min_sharpness:
+        return f"image_too_blurry:{target.sharpness_laplacian_var:.3f}<threshold:{min_sharpness:.3f}"
+    return None
 
 
 def expand_image_inputs(image_args: Sequence[str]) -> List[Path]:
@@ -924,13 +1137,17 @@ def process_sample(
     result.raw_corners_uv = raw
     result.corners_uv = corners
     result.detector = detector_name
-    result.board_area_px = area
+    assign_chessboard_quality(result, sample.image_bgr, corners, area)
 
     if corners is None:
         result.reason = "chessboard_not_found"
         return result
-    if area < float(args.min_board_area_px):
-        result.reason = f"board_area_too_small:{area:.1f}px2<threshold:{float(args.min_board_area_px):.1f}px2"
+    if result.board_area_px < float(args.min_board_area_px):
+        result.reason = f"board_area_too_small:{result.board_area_px:.1f}px2<threshold:{float(args.min_board_area_px):.1f}px2"
+        return result
+    quality_reason = quality_rejection_reason(result, args)
+    if quality_reason is not None:
+        result.reason = quality_reason
         return result
 
     try:
@@ -983,6 +1200,40 @@ def final_rms_for_result(
     return float(np.sqrt(np.mean(np.sum(delta * delta, axis=1))))
 
 
+def reprojection_error_stats(
+    result: PnpResult,
+    board_points: np.ndarray,
+    base_to_camera: np.ndarray,
+    intrinsics: Intrinsics,
+) -> Dict[str, Any]:
+    if result.corners_uv is None or result.base_to_board is None:
+        return {"count": 0, "rms_px": None, "median_px": None, "p95_px": None, "max_px": None}
+    projected = project_board_from_base_pose(board_points, result.base_to_board, base_to_camera, intrinsics)
+    distances = np.linalg.norm(projected - result.corners_uv.reshape(-1, 2), axis=1)
+    return {
+        "count": int(distances.size),
+        "rms_px": float(np.sqrt(np.mean(distances * distances))),
+        "median_px": float(np.median(distances)),
+        "p95_px": float(np.percentile(distances, 95.0)),
+        "max_px": float(np.max(distances)),
+    }
+
+
+def numeric_stats(values: Sequence[float]) -> Dict[str, Any]:
+    finite = [float(value) for value in values if math.isfinite(float(value))]
+    if not finite:
+        return {"count": 0, "min": None, "median": None, "p95": None, "max": None, "mean": None}
+    arr = np.asarray(finite, dtype=np.float64)
+    return {
+        "count": int(arr.size),
+        "min": float(np.min(arr)),
+        "median": float(np.median(arr)),
+        "p95": float(np.percentile(arr, 95.0)),
+        "max": float(np.max(arr)),
+        "mean": float(np.mean(arr)),
+    }
+
+
 def rotation_angle_deg(a: np.ndarray, b: np.ndarray) -> float:
     delta = np.asarray(a, dtype=np.float64).reshape(3, 3).T @ np.asarray(b, dtype=np.float64).reshape(3, 3)
     cos_value = max(-1.0, min(1.0, (float(np.trace(delta)) - 1.0) * 0.5))
@@ -1030,9 +1281,15 @@ def robust_pose_average(results: Sequence[PnpResult], args: argparse.Namespace) 
         inliers = filtered
 
     weights = np.asarray(
-        [1.0 / max(float(item.pnp_rms_px) ** 2, 1e-6) for item in inliers],
+        [
+            (1.0 / max(float(item.pnp_rms_px) ** 2, 1e-6))
+            * max(float(item.quality_score), float(item.board_area_ratio), 1e-6)
+            for item in inliers
+        ],
         dtype=np.float64,
     )
+    if float(np.sum(weights)) <= 0.0:
+        weights = np.ones((len(inliers),), dtype=np.float64)
     weights /= float(np.sum(weights))
     translation = np.sum(
         np.asarray([item.base_to_camera[:3, 3] for item in inliers], dtype=np.float64) * weights.reshape(-1, 1),
@@ -1067,23 +1324,33 @@ def global_refine_pose(
 
     point_sets: List[np.ndarray] = []
     uv_sets: List[np.ndarray] = []
+    sample_names: List[str] = []
+    area_ratios: List[float] = []
     for item in results:
         if not item.accepted or item.base_to_board is None or item.corners_uv is None:
             continue
         point_sets.append(transform_points(item.base_to_board, board_points))
         uv_sets.append(np.asarray(item.corners_uv, dtype=np.float64).reshape(-1, 2))
+        sample_names.append(item.sample_name)
+        area_ratios.append(max(float(item.board_area_ratio), 1e-6))
 
     if not point_sets:
         return initial_base_to_camera, {"enabled": False, "reason": "no_refine_points"}
 
-    def residuals(x: np.ndarray) -> np.ndarray:
+    median_area_ratio = float(np.median(np.asarray(area_ratios, dtype=np.float64))) if area_ratios else 1.0
+    sample_weights = [
+        float(np.clip(math.sqrt(area_ratio / max(median_area_ratio, 1e-6)), FIXED_REFINE_AREA_WEIGHT_MIN, FIXED_REFINE_AREA_WEIGHT_MAX))
+        for area_ratio in area_ratios
+    ]
+
+    def residuals(x: np.ndarray, weighted: bool) -> np.ndarray:
         r_base_camera, _ = cv2.Rodrigues(x[:3].reshape(3, 1))
         t_base_camera = x[3:6].reshape(3)
         r_camera_base = r_base_camera.T
         t_camera_base = -r_camera_base @ t_base_camera
         rvec_camera_base, _ = cv2.Rodrigues(r_camera_base)
         values: List[np.ndarray] = []
-        for points_base, observed_uv in zip(point_sets, uv_sets):
+        for points_base, observed_uv, sample_weight in zip(point_sets, uv_sets, sample_weights):
             projected, _ = cv2.projectPoints(
                 points_base.astype(np.float64),
                 rvec_camera_base,
@@ -1091,18 +1358,25 @@ def global_refine_pose(
                 intrinsics.camera_matrix.astype(np.float64),
                 intrinsics.dist_coeffs.astype(np.float64),
             )
-            values.append((projected.reshape(-1, 2) - observed_uv).reshape(-1))
+            delta = projected.reshape(-1, 2) - observed_uv
+            if weighted:
+                delta = delta * float(sample_weight)
+            values.append(delta.reshape(-1))
         return np.concatenate(values)
 
-    before = residuals(initial)
+    def euclidean_rms_px(x: np.ndarray) -> float:
+        raw = residuals(x, weighted=False).reshape(-1, 2)
+        return float(np.sqrt(np.mean(np.sum(raw * raw, axis=1))))
+
+    before_weighted = residuals(initial, weighted=True)
     fit = least_squares(
-        residuals,
+        lambda x: residuals(x, weighted=True),
         initial,
         loss=args.refine_loss,
         f_scale=float(args.loss_scale_px),
         max_nfev=int(args.max_refine_iterations),
     )
-    after = residuals(fit.x)
+    after_weighted = residuals(fit.x, weighted=True)
     refined_rotation, _ = cv2.Rodrigues(fit.x[:3].reshape(3, 1))
     refined = make_transform(refined_rotation, fit.x[3:6])
     return refined, {
@@ -1111,8 +1385,84 @@ def global_refine_pose(
         "status": int(fit.status),
         "message": str(fit.message),
         "iterations": int(fit.nfev),
-        "initial_rms_px": float(np.sqrt(np.mean(before * before))),
-        "refined_rms_px": float(np.sqrt(np.mean(after * after))),
+        "initial_rms_px": euclidean_rms_px(initial),
+        "refined_rms_px": euclidean_rms_px(fit.x),
+        "weighted_coordinate_initial_rms_px": float(np.sqrt(np.mean(before_weighted * before_weighted))),
+        "weighted_coordinate_refined_rms_px": float(np.sqrt(np.mean(after_weighted * after_weighted))),
+        "sample_weighting": {
+            "mode": "sqrt_board_area_ratio_to_median",
+            "median_board_area_ratio": median_area_ratio,
+            "min_weight": FIXED_REFINE_AREA_WEIGHT_MIN,
+            "max_weight": FIXED_REFINE_AREA_WEIGHT_MAX,
+            "weights_by_sample": {name: float(weight) for name, weight in zip(sample_names, sample_weights)},
+        },
+    }
+
+
+def mark_pose_filter_reasons(results: Sequence[PnpResult], inliers: Sequence[PnpResult]) -> None:
+    inlier_ids = {id(item) for item in inliers}
+    for item in results:
+        if not item.accepted:
+            item.pose_filter_reason = "not_pnp_accepted"
+        elif id(item) in inlier_ids:
+            item.pose_filter_reason = "ok"
+        elif item.pose_filter_reason.startswith("final_rms_outlier"):
+            continue
+        else:
+            item.pose_filter_reason = "pose_spread_outlier"
+
+
+def filter_final_rms_inliers(inliers: Sequence[PnpResult], args: argparse.Namespace) -> Tuple[List[PnpResult], Dict[str, Any]]:
+    max_final_rms = float(getattr(args, "max_final_rms_px", 0.0) or 0.0)
+    if max_final_rms <= 0.0:
+        for item in inliers:
+            item.pose_filter_reason = "ok"
+        return list(inliers), {"enabled": False, "reason": "disabled"}
+
+    kept: List[PnpResult] = []
+    rejected: List[PnpResult] = []
+    for item in inliers:
+        if math.isfinite(float(item.final_rms_px)) and float(item.final_rms_px) <= max_final_rms:
+            kept.append(item)
+        else:
+            rejected.append(item)
+
+    if not rejected:
+        for item in inliers:
+            item.pose_filter_reason = "ok"
+        return list(inliers), {
+            "enabled": True,
+            "threshold_px": max_final_rms,
+            "rejected_samples": [],
+            "kept_samples": [item.sample_name for item in kept],
+            "reason": "no_outliers",
+        }
+
+    if len(kept) < int(args.min_samples):
+        for item in inliers:
+            item.pose_filter_reason = "ok:min_samples_guard"
+        return list(inliers), {
+            "enabled": True,
+            "threshold_px": max_final_rms,
+            "rejected_samples": [
+                {"name": item.sample_name, "final_rms_px": float(item.final_rms_px)} for item in rejected
+            ],
+            "kept_samples": [item.sample_name for item in inliers],
+            "reason": "min_samples_guard",
+        }
+
+    for item in kept:
+        item.pose_filter_reason = "ok"
+    for item in rejected:
+        item.pose_filter_reason = f"final_rms_outlier:{item.final_rms_px:.3f}px>{max_final_rms:.3f}px"
+    return kept, {
+        "enabled": True,
+        "threshold_px": max_final_rms,
+        "rejected_samples": [
+            {"name": item.sample_name, "final_rms_px": float(item.final_rms_px)} for item in rejected
+        ],
+        "kept_samples": [item.sample_name for item in kept],
+        "reason": "filtered",
     }
 
 
@@ -1185,6 +1535,8 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
             self.intrinsics = intrinsics
             self.samples: List[Sample] = []
             self.last_capture = 0.0
+            self.skipped_count = 0
+            self.skip_reasons: Dict[str, int] = {}
             self.create_subscription(ROSImage, args.image_topic, self.image_callback, qos_profile)
             if self.intrinsics is None:
                 self.create_subscription(CameraInfo, args.camera_info_topic, self.info_callback, qos_profile)
@@ -1223,6 +1575,38 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
             if now - self.last_capture < float(args.sample_period_sec):
                 return
             image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+            corners, _raw, detector_name, area = detect_chessboard(
+                image,
+                args.cols,
+                args.rows,
+                args.detector,
+                args.corner_order,
+            )
+            metrics = chessboard_quality_metrics(image, corners, area)
+            probe = argparse.Namespace(
+                board_area_ratio=metrics["board_area_ratio"],
+                min_corner_margin_px=metrics["min_corner_margin_px"],
+                sharpness_laplacian_var=metrics["sharpness_laplacian_var"],
+            )
+            reject_reason = None
+            if corners is None:
+                reject_reason = "chessboard_not_found"
+            elif metrics["board_area_px2"] < float(args.min_board_area_px):
+                reject_reason = (
+                    f"board_area_too_small:{metrics['board_area_px2']:.1f}px2"
+                    f"<threshold:{float(args.min_board_area_px):.1f}px2"
+                )
+            else:
+                reject_reason = quality_rejection_reason(probe, args)
+            if reject_reason is not None:
+                self.skipped_count += 1
+                reason_key = reject_reason.split(":", 1)[0]
+                self.skip_reasons[reason_key] = int(self.skip_reasons.get(reason_key, 0)) + 1
+                self.get_logger().info(
+                    f"skipped frame: {reject_reason}, detector={detector_name or '-'}, "
+                    f"area_ratio={metrics['board_area_ratio']:.4f}, sharpness={metrics['sharpness_laplacian_var']:.1f}"
+                )
+                return
             sample_index = len(self.samples) + 1
             self.samples.append(
                 Sample(
@@ -1244,7 +1628,11 @@ def collect_ros_samples(args: argparse.Namespace, intrinsics: Optional[Intrinsic
         if node.intrinsics is None:
             raise RuntimeError("Timed out waiting for CameraInfo")
         if not node.samples:
-            raise RuntimeError("Timed out waiting for RGB frames")
+            raise RuntimeError(
+                "No accepted RGB frames before timeout; "
+                f"skipped={node.skipped_count}, skip_reasons={node.skip_reasons}. "
+                "Check chessboard visibility/size or relax quality gates explicitly for diagnostics."
+            )
         return node.samples, node.intrinsics
     finally:
         node.destroy_node()
@@ -1269,6 +1657,8 @@ def collect_ros_image_samples(args: argparse.Namespace, base_to_board: np.ndarra
             self.bridge = CvBridge()
             self.samples: List[Sample] = []
             self.last_capture = 0.0
+            self.skipped_count = 0
+            self.skip_reasons: Dict[str, int] = {}
             self.create_subscription(ROSImage, args.image_topic, self.image_callback, qos_profile)
             self.get_logger().info(
                 f"camera_profile={args.camera_profile} image_topic={args.image_topic} qos={args.camera_qos}"
@@ -1281,6 +1671,38 @@ def collect_ros_image_samples(args: argparse.Namespace, base_to_board: np.ndarra
             if now - self.last_capture < float(args.sample_period_sec):
                 return
             image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+            corners, _raw, detector_name, area = detect_chessboard(
+                image,
+                args.cols,
+                args.rows,
+                args.detector,
+                args.corner_order,
+            )
+            metrics = chessboard_quality_metrics(image, corners, area)
+            probe = argparse.Namespace(
+                board_area_ratio=metrics["board_area_ratio"],
+                min_corner_margin_px=metrics["min_corner_margin_px"],
+                sharpness_laplacian_var=metrics["sharpness_laplacian_var"],
+            )
+            reject_reason = None
+            if corners is None:
+                reject_reason = "chessboard_not_found"
+            elif metrics["board_area_px2"] < float(args.min_board_area_px):
+                reject_reason = (
+                    f"board_area_too_small:{metrics['board_area_px2']:.1f}px2"
+                    f"<threshold:{float(args.min_board_area_px):.1f}px2"
+                )
+            else:
+                reject_reason = quality_rejection_reason(probe, args)
+            if reject_reason is not None:
+                self.skipped_count += 1
+                reason_key = reject_reason.split(":", 1)[0]
+                self.skip_reasons[reason_key] = int(self.skip_reasons.get(reason_key, 0)) + 1
+                self.get_logger().info(
+                    f"skipped frame: {reject_reason}, detector={detector_name or '-'}, "
+                    f"area_ratio={metrics['board_area_ratio']:.4f}, sharpness={metrics['sharpness_laplacian_var']:.1f}"
+                )
+                return
             sample_index = len(self.samples) + 1
             self.samples.append(
                 Sample(
@@ -1300,7 +1722,11 @@ def collect_ros_image_samples(args: argparse.Namespace, base_to_board: np.ndarra
         while rclpy.ok() and time.monotonic() < deadline and len(node.samples) < int(args.frames):
             rclpy.spin_once(node, timeout_sec=0.1)
         if not node.samples:
-            raise RuntimeError("Timed out waiting for RGB frames")
+            raise RuntimeError(
+                "No accepted RGB frames before timeout; "
+                f"skipped={node.skipped_count}, skip_reasons={node.skip_reasons}. "
+                "Check chessboard visibility/size or relax quality gates explicitly for diagnostics."
+            )
         return node.samples
     finally:
         node.destroy_node()
@@ -1347,9 +1773,20 @@ def build_result_yaml(
             "reason": item.reason,
             "detector": item.detector,
             "board_area_px2": float(item.board_area_px),
+            "board_area_ratio": float(item.board_area_ratio),
+            "min_corner_margin_px": float(item.min_corner_margin_px),
+            "sharpness_laplacian_var": float(item.sharpness_laplacian_var),
+            "quality_score": float(item.quality_score),
             "pnp_method": item.pnp_method,
             "pnp_rms_px": None if not math.isfinite(float(item.pnp_rms_px)) else float(item.pnp_rms_px),
             "final_rms_px": None if not math.isfinite(float(item.final_rms_px)) else float(item.final_rms_px),
+            "pose_filter_reason": item.pose_filter_reason,
+            "final_reprojection_error_px": reprojection_error_stats(
+                item,
+                board_points,
+                reference_to_camera_optical,
+                intrinsics,
+            ),
             "board_to_camera_z_m": None if not math.isfinite(float(item.board_to_camera_z_m)) else float(item.board_to_camera_z_m),
             "image_path": str(item.image_path) if item.image_path else "",
         }
@@ -1394,7 +1831,18 @@ def build_result_yaml(
             "corner_order": args.corner_order,
             "expected_camera_side": args.camera_on_board_side,
         },
+        "sample_filters": {
+            "min_board_area_px2": float(args.min_board_area_px),
+            "min_board_area_ratio": float(args.min_board_area_ratio),
+            "min_corner_margin_px": float(args.min_corner_margin_px),
+            "min_sharpness_laplacian": float(args.min_sharpness_laplacian),
+            "max_pnp_rms_px": float(args.max_pnp_rms_px),
+            "max_final_rms_px": float(args.max_final_rms_px),
+            "pose_outlier_m": float(args.pose_outlier_m),
+            "pose_outlier_deg": float(args.pose_outlier_deg),
+        },
         "reference_to_board": transform_with_source_to_yaml_node(reference_to_board, reference_to_board_source),
+        "reference_to_board_measurement": getattr(args, "reference_to_board_measurement", {}),
         "camera_intrinsics": {
             "source": intrinsics.source,
             "image_width": intrinsics.image_width,
@@ -1409,6 +1857,10 @@ def build_result_yaml(
             "median_pnp_rms_px": None if not accepted_rms else float(np.median(np.asarray(accepted_rms))),
             "median_final_rms_px": None if not final_rms else float(np.median(np.asarray(final_rms))),
             "max_final_rms_px": None if not final_rms else float(np.max(np.asarray(final_rms))),
+            "board_area_ratio": numeric_stats([item.board_area_ratio for item in all_results if item.accepted]),
+            "corner_margin_px": numeric_stats([item.min_corner_margin_px for item in all_results if item.accepted]),
+            "sharpness_laplacian_var": numeric_stats([item.sharpness_laplacian_var for item in all_results if item.accepted]),
+            "quality_score": numeric_stats([item.quality_score for item in all_results if item.accepted]),
             "pose_spread": spread_m,
             "global_refinement": refine_info,
         },
@@ -1486,12 +1938,16 @@ def process_intrinsics_sample(
     result.raw_corners_uv = raw
     result.corners_uv = corners
     result.detector = detector_name
-    result.board_area_px = area
+    assign_chessboard_quality(result, sample.image_bgr, corners, area)
     if corners is None:
         result.reason = "chessboard_not_found"
         return result
-    if area < float(args.min_board_area_px):
-        result.reason = f"board_area_too_small:{area:.1f}px2<threshold:{float(args.min_board_area_px):.1f}px2"
+    if result.board_area_px < float(args.min_board_area_px):
+        result.reason = f"board_area_too_small:{result.board_area_px:.1f}px2<threshold:{float(args.min_board_area_px):.1f}px2"
+        return result
+    quality_reason = quality_rejection_reason(result, args)
+    if quality_reason is not None:
+        result.reason = quality_reason
         return result
     result.accepted = True
     result.reason = "ok"
@@ -1660,6 +2116,10 @@ def build_intrinsics_yaml(
                 "reason": item.reason,
                 "detector": item.detector,
                 "board_area_px2": float(item.board_area_px),
+                "board_area_ratio": float(item.board_area_ratio),
+                "min_corner_margin_px": float(item.min_corner_margin_px),
+                "sharpness_laplacian_var": float(item.sharpness_laplacian_var),
+                "quality_score": float(item.quality_score),
                 "reprojection_rms_px": None
                 if not math.isfinite(float(item.reprojection_rms_px))
                 else float(item.reprojection_rms_px),
@@ -1692,6 +2152,12 @@ def build_intrinsics_yaml(
             "square_size_m": float(args.square_size_m),
             "corner_order": args.corner_order,
         },
+        "sample_filters": {
+            "min_board_area_px2": float(args.min_board_area_px),
+            "min_board_area_ratio": float(args.min_board_area_ratio),
+            "min_corner_margin_px": float(args.min_corner_margin_px),
+            "min_sharpness_laplacian": float(args.min_sharpness_laplacian),
+        },
         "input": {
             "image_topic": args.image_topic,
             "camera_info_topic": args.camera_info_topic,
@@ -1701,6 +2167,10 @@ def build_intrinsics_yaml(
         "quality": {
             "total_samples": int(len(results)),
             "accepted_samples": int(len(accepted)),
+            "board_area_ratio": numeric_stats([item.board_area_ratio for item in accepted]),
+            "corner_margin_px": numeric_stats([item.min_corner_margin_px for item in accepted]),
+            "sharpness_laplacian_var": numeric_stats([item.sharpness_laplacian_var for item in accepted]),
+            "quality_score": numeric_stats([item.quality_score for item in accepted]),
             **stats,
         },
         "per_view": per_view,
@@ -1746,7 +2216,8 @@ def run_intrinsics_calibration(args: argparse.Namespace) -> int:
         status = "OK" if item.accepted else "REJECT"
         print(
             f"[{status}] {sample.name}: reason={item.reason}, detector={item.detector or '-'}, "
-            f"area={item.board_area_px:.1f}px2",
+            f"area={item.board_area_px:.1f}px2, area_ratio={item.board_area_ratio:.4f}, "
+            f"sharpness={item.sharpness_laplacian_var:.1f}",
             flush=True,
         )
 
@@ -1830,9 +2301,25 @@ def run_self_test() -> int:
     translation_error = float(np.linalg.norm(solved_base_to_camera[:3, 3] - expected_base_to_camera[:3, 3]))
     rotation_error = rotation_angle_deg(solved_base_to_camera[:3, :3], expected_base_to_camera[:3, :3])
     board_side_z = board_to_camera_z_m(solved_camera_to_board)
-    print(f"self-test rms={rms:.8f}px translation_error={translation_error:.10f}m rotation_error={rotation_error:.10f}deg")
+    measured_indices = [0, Args.cols - 1, Args.cols * (Args.rows - 1), Args.cols * Args.rows - 1]
+    measured_board_points = np.asarray([board_points[index] for index in measured_indices], dtype=np.float64)
+    measured_base_points = transform_points(base_to_board, measured_board_points)
+    solved_base_to_board, board_fit_stats = estimate_transform_from_correspondences(measured_board_points, measured_base_points)
+    board_fit_translation_error = float(np.linalg.norm(solved_base_to_board[:3, 3] - base_to_board[:3, 3]))
+    board_fit_rotation_error = rotation_angle_deg(solved_base_to_board[:3, :3], base_to_board[:3, :3])
+    print(
+        f"self-test rms={rms:.8f}px translation_error={translation_error:.10f}m "
+        f"rotation_error={rotation_error:.10f}deg board_fit_rms={board_fit_stats['rms_m']:.10f}m",
+        flush=True,
+    )
     print(f"self-test board_to_camera_z={board_side_z:.10f}m")
-    if translation_error > 1e-7 or rotation_error > 1e-5 or board_side_z <= 0.0:
+    if (
+        translation_error > 1e-7
+        or rotation_error > 1e-5
+        or board_side_z <= 0.0
+        or board_fit_translation_error > 1e-10
+        or board_fit_rotation_error > 1e-8
+    ):
         return 1
     return 0
 
@@ -1868,7 +2355,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--camera-profile",
         choices=sorted(CAMERA_PROFILES.keys()),
-        default="orbbec",
+        default="down_orbbec",
         help=f"Known camera topic/QoS profile. Available: {profile_names_text()}",
     )
     parser.add_argument("--list-camera-profiles", action="store_true", help="Print built-in camera profiles and exit.")
@@ -1913,7 +2400,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sample-period-sec", type=float, default=FIXED_SAMPLE_PERIOD_SEC)
     parser.add_argument("--wait-sec", type=float, default=FIXED_WAIT_SEC)
     parser.add_argument("--min-board-area-px", type=float, default=FIXED_MIN_BOARD_AREA_PX)
+    parser.add_argument(
+        "--min-board-area-ratio",
+        type=float,
+        default=FIXED_MIN_BOARD_AREA_RATIO,
+        help="Reject samples whose detected chessboard area ratio is below this value. 0 disables this gate.",
+    )
+    parser.add_argument(
+        "--min-corner-margin-px",
+        type=float,
+        default=FIXED_MIN_CORNER_MARGIN_PX,
+        help="Reject samples with any detected corner closer than this many pixels to the image edge. 0 disables this gate.",
+    )
+    parser.add_argument(
+        "--min-sharpness-laplacian",
+        type=float,
+        default=FIXED_MIN_SHARPNESS_LAPLACIAN,
+        help="Reject blurry samples by Laplacian variance inside the board bounding box. 0 disables this gate.",
+    )
     parser.add_argument("--max-pnp-rms-px", type=float, default=FIXED_MAX_PNP_RMS_PX)
+    parser.add_argument(
+        "--max-final-rms-px",
+        type=float,
+        default=FIXED_MAX_FINAL_RMS_PX,
+        help="After global refinement, drop pose inliers above this final reprojection RMS and refine again. 0 disables this pass.",
+    )
     parser.add_argument(
         "--camera-on-board-side",
         choices=("positive", "negative", "any"),
@@ -1957,10 +2468,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Board RPY in base_link, radians. Used only with --base-to-board-xyz.",
     )
     parser.add_argument(
+        "--base-board-corner",
+        nargs=4,
+        action="append",
+        default=[],
+        metavar=("INDEX", "X", "Y", "Z"),
+        help=(
+            "Measured inner chessboard corner in base_link. INDEX is the script/debug corner index "
+            "0..cols*rows-1; X/Y/Z are meters. Repeat at least 3 non-collinear corners to solve "
+            "base_link -> chessboard from physical measurements."
+        ),
+    )
+    parser.add_argument(
+        "--base-board-corners-yaml",
+        default="",
+        help=(
+            "YAML with base_board_corners: [{index: 0, xyz_m: [x,y,z]}, ...]. "
+            "Equivalent to repeated --base-board-corner."
+        ),
+    )
+    parser.add_argument(
         "--use-default-base-board-pose",
         action="store_true",
-        help="Use the current 41 robot board pose base_link -> board xyz=[0.66, 0.0, 0.69], rpy=[0,0,0].",
+        help=(
+            "Use a rough legacy 41 robot board pose. Disabled for formal calibration unless "
+            "--allow-rough-default-base-board-pose is also set."
+        ),
     )
+    parser.add_argument("--allow-rough-default-base-board-pose", action="store_true")
     parser.add_argument("--output-yaml", default=None)
     parser.add_argument("--debug-dir", default=None)
     parser.add_argument("--no-debug-images", action="store_true")
@@ -1975,7 +2510,7 @@ def run_extrinsics_calibration(args: argparse.Namespace, parser: argparse.Argume
     board_points = build_board_points(args.cols, args.rows, args.square_size_m)
 
     try:
-        reference_to_board, reference_to_board_source, reference_frame = resolve_reference_to_board(args)
+        reference_to_board, reference_to_board_source, reference_frame = resolve_reference_to_board(args, board_points)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -1997,6 +2532,16 @@ def run_extrinsics_calibration(args: argparse.Namespace, parser: argparse.Argume
     print(f"  reference_frame={reference_frame}", flush=True)
     print(f"  reference_to_board_source={reference_to_board_source}", flush=True)
     print(f"  reference_to_board_xyz={format_vec(reference_to_board[:3, 3])}", flush=True)
+    measurement_info = getattr(args, "reference_to_board_measurement", {})
+    if measurement_info:
+        print(f"  reference_to_board_measurement_method={measurement_info.get('method', '-')}", flush=True)
+        if "rms_m" in measurement_info:
+            print(
+                "  reference_to_board_measurement_residual="
+                f"rms={float(measurement_info['rms_m']):.6f}m "
+                f"max={float(measurement_info['max_m']):.6f}m",
+                flush=True,
+            )
     if reference_frame == "chessboard":
         print("  base_link_extrinsic=unavailable_without_known_base_to_board_pose", flush=True)
     print("  board_definition=origin_at_center, fixed_9x6_inner_corners, square_0.025m", flush=True)
@@ -2015,6 +2560,7 @@ def run_extrinsics_calibration(args: argparse.Namespace, parser: argparse.Argume
         print(
             f"[{status}] {sample.name}: reason={item.reason}, "
             f"detector={item.detector or '-'}, area={item.board_area_px:.1f}px2, "
+            f"area_ratio={item.board_area_ratio:.4f}, sharpness={item.sharpness_laplacian_var:.1f}, "
             f"pnp_rms={item.pnp_rms_px:.4f}px",
             flush=True,
         )
@@ -2024,10 +2570,22 @@ def run_extrinsics_calibration(args: argparse.Namespace, parser: argparse.Argume
         raise RuntimeError(f"Only {len(accepted)} accepted samples; need at least {int(args.min_samples)}")
 
     initial_pose, inliers = robust_pose_average(results, args)
+    mark_pose_filter_reasons(results, inliers)
     refined_pose, refine_info = global_refine_pose(initial_pose, inliers, board_points, intrinsics, args)
     for item in results:
         if item.accepted:
             item.final_rms_px = final_rms_for_result(item, board_points, refined_pose, intrinsics)
+    filtered_inliers, final_rms_filter_info = filter_final_rms_inliers(inliers, args)
+    if len(filtered_inliers) != len(inliers):
+        second_pose, second_refine_info = global_refine_pose(refined_pose, filtered_inliers, board_points, intrinsics, args)
+        refined_pose = second_pose
+        inliers = filtered_inliers
+        refine_info["second_pass_after_final_rms_filter"] = second_refine_info
+        for item in results:
+            if item.accepted:
+                item.final_rms_px = final_rms_for_result(item, board_points, refined_pose, intrinsics)
+        mark_pose_filter_reasons(results, inliers)
+    refine_info["final_rms_filter"] = final_rms_filter_info
 
     output_yaml = Path(args.output_yaml).expanduser().resolve()
     output_yaml.parent.mkdir(parents=True, exist_ok=True)

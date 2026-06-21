@@ -28,15 +28,20 @@ from pnp_chessboard_extrinsic_calib import (
     FIXED_CORNER_ORDER,
     FIXED_DETECTOR,
     FIXED_FRAMES,
+    FIXED_MIN_BOARD_AREA_RATIO,
     FIXED_MIN_BOARD_AREA_PX,
+    FIXED_MIN_CORNER_MARGIN_PX,
+    FIXED_MIN_SHARPNESS_LAPLACIAN,
     FIXED_SAMPLE_PERIOD_SEC,
     FIXED_SQUARE_SIZE_M,
     FIXED_WAIT_SEC,
     apply_camera_profile,
+    chessboard_quality_metrics,
     detect_chessboard,
     draw_corner_debug,
     get_ros_qos_profile,
     profile_names_text,
+    quality_rejection_reason,
 )
 
 
@@ -100,6 +105,9 @@ def capture_ros_images(args: argparse.Namespace) -> int:
             "corner_order": args.corner_order,
             "detector": args.detector,
             "min_board_area_px2": float(args.min_board_area_px),
+            "min_board_area_ratio": float(args.min_board_area_ratio),
+            "min_corner_margin_px": float(args.min_corner_margin_px),
+            "min_sharpness_laplacian": float(args.min_sharpness_laplacian),
         },
         "capture": {
             "target_accepted_frames": int(args.frames),
@@ -141,14 +149,25 @@ def capture_ros_images(args: argparse.Namespace) -> int:
                 args.detector,
                 args.corner_order,
             )
+            metrics = chessboard_quality_metrics(image, corners, area)
+            probe = argparse.Namespace(
+                board_area_ratio=metrics["board_area_ratio"],
+                min_corner_margin_px=metrics["min_corner_margin_px"],
+                sharpness_laplacian_var=metrics["sharpness_laplacian_var"],
+            )
             accepted = True
             reason = "ok"
             if args.require_chessboard and corners is None:
                 accepted = False
                 reason = "chessboard_not_found"
-            elif args.require_chessboard and area < float(args.min_board_area_px):
+            elif args.require_chessboard and metrics["board_area_px2"] < float(args.min_board_area_px):
                 accepted = False
-                reason = f"board_area_too_small:{area:.1f}px2"
+                reason = f"board_area_too_small:{metrics['board_area_px2']:.1f}px2"
+            elif args.require_chessboard:
+                quality_reason = quality_rejection_reason(probe, args)
+                if quality_reason is not None:
+                    accepted = False
+                    reason = quality_reason
 
             if accepted:
                 self.accepted_count += 1
@@ -162,7 +181,11 @@ def capture_ros_images(args: argparse.Namespace) -> int:
                     "stamp_sec": int(getattr(msg.header.stamp, "sec", 0)),
                     "stamp_nanosec": int(getattr(msg.header.stamp, "nanosec", 0)),
                     "detector": detector_name,
-                    "board_area_px2": float(area),
+                    "board_area_px2": float(metrics["board_area_px2"]),
+                    "board_area_ratio": float(metrics["board_area_ratio"]),
+                    "min_corner_margin_px": float(metrics["min_corner_margin_px"]),
+                    "sharpness_laplacian_var": float(metrics["sharpness_laplacian_var"]),
+                    "quality_score": float(metrics["quality_score"]),
                     "accepted": True,
                     "reason": reason,
                 }
@@ -177,7 +200,10 @@ def capture_ros_images(args: argparse.Namespace) -> int:
                         f"{stem} {reason}",
                     )
                 self.get_logger().info(
-                    f"saved {self.accepted_count}/{int(args.frames)}: {image_path.name} area={area:.1f}px2"
+                    f"saved {self.accepted_count}/{int(args.frames)}: {image_path.name} "
+                    f"area={metrics['board_area_px2']:.1f}px2 "
+                    f"area_ratio={metrics['board_area_ratio']:.4f} "
+                    f"sharpness={metrics['sharpness_laplacian_var']:.1f}"
                 )
             else:
                 self.rejected_count += 1
@@ -188,7 +214,11 @@ def capture_ros_images(args: argparse.Namespace) -> int:
                     "stamp_sec": int(getattr(msg.header.stamp, "sec", 0)),
                     "stamp_nanosec": int(getattr(msg.header.stamp, "nanosec", 0)),
                     "detector": detector_name,
-                    "board_area_px2": float(area),
+                    "board_area_px2": float(metrics["board_area_px2"]),
+                    "board_area_ratio": float(metrics["board_area_ratio"]),
+                    "min_corner_margin_px": float(metrics["min_corner_margin_px"]),
+                    "sharpness_laplacian_var": float(metrics["sharpness_laplacian_var"]),
+                    "quality_score": float(metrics["quality_score"]),
                     "accepted": False,
                     "reason": reason,
                 }
@@ -249,7 +279,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--camera-profile",
         choices=sorted(CAMERA_PROFILES.keys()),
-        default="orbbec",
+        default="down_orbbec",
         help=f"Known camera topic/QoS profile. Available: {profile_names_text()}",
     )
     parser.add_argument("--list-camera-profiles", action="store_true")
@@ -274,6 +304,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--detector", choices=("auto", "sb", "legacy"), default=FIXED_DETECTOR)
     parser.add_argument("--min-board-area-px", type=float, default=FIXED_MIN_BOARD_AREA_PX)
+    parser.add_argument("--min-board-area-ratio", type=float, default=FIXED_MIN_BOARD_AREA_RATIO)
+    parser.add_argument("--min-corner-margin-px", type=float, default=FIXED_MIN_CORNER_MARGIN_PX)
+    parser.add_argument("--min-sharpness-laplacian", type=float, default=FIXED_MIN_SHARPNESS_LAPLACIAN)
     parser.add_argument("--no-require-chessboard", dest="require_chessboard", action="store_false")
     parser.add_argument("--save-rejected", action="store_true")
     parser.set_defaults(require_chessboard=True)
